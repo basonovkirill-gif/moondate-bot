@@ -783,6 +783,15 @@ async def send_profile_card(message, user, own=False, reply_markup=None):
         )).fetchone()
     premium_until = premium_row[0] if premium_row else None
     caption = render_profile(user, own=own, is_tester=is_tester, premium_until=premium_until)
+    async with aiosqlite.connect(DB) as db:
+        extra = await (await db.execute("SELECT music, daily_answer, profile_theme FROM users WHERE user_id=?", (user[0],))).fetchone()
+    if extra:
+        if extra[0]:
+            caption += "\n\n🎧 МУЗЫКА\n" + extra[0]
+        if extra[1]:
+            caption += "\n\n❔ ОТВЕТ ДНЯ\n" + extra[1]
+        themes = {"moon": "🌙 Лунная", "blue": "💙 Синяя", "violet": "💜 Фиолетовая"}
+        caption += "\n🎨 " + themes.get(extra[2] or "moon", "🌙 Лунная")
     media_type = user[11] if len(user) > 11 else ""
     media_file_id = user[12] if len(user) > 12 else ""
     if media_type == "photo" and media_file_id:
@@ -965,6 +974,7 @@ async def next_profile(user_id):
             WHERE u.user_id != ? AND u.age BETWEEN ? AND ?
               AND u.age_confirmed=1 AND u.active=1
               AND u.city IS NOT NULL AND TRIM(u.city) != ''
+              AND COALESCE(u.profile_visible, 1)=1
               AND LOWER(TRIM(u.city)) = LOWER(TRIM(?))
               AND NOT EXISTS (SELECT 1 FROM blocked b WHERE b.user_id=u.user_id
                     AND (b.expires_at IS NULL OR datetime(b.expires_at) > CURRENT_TIMESTAMP))
@@ -976,7 +986,12 @@ async def next_profile(user_id):
             ORDER BY RANDOM()
         """, (user_id, min_age, max_age, me[7], user_id, user_id, user_id, user_id))
         candidates = await cur.fetchall()
+    async with aiosqlite.connect(DB) as db:
+        filter_row = await (await db.execute("SELECT interest_filter FROM users WHERE user_id=?", (user_id,))).fetchone()
+    selected_interest = filter_row[0] if filter_row else ""
     for candidate in candidates:
+        if selected_interest and selected_interest.lower() not in (candidate[2] or "").lower():
+            continue
         if mutually_compatible(me, candidate):
             return candidate
     return None
@@ -1081,6 +1096,10 @@ def incoming_likes_text(counts):
 
 
 async def notify_incoming_like(user_id):
+    async with aiosqlite.connect(DB) as db:
+        preference = await (await db.execute("SELECT notifications_enabled FROM users WHERE user_id=?", (user_id,))).fetchone()
+    if preference and not preference[0]:
+        return
     counts = await incoming_like_counts(user_id)
     if not sum(counts.values()):
         return
@@ -1263,8 +1282,14 @@ async def like_profile(callback: CallbackQuery):
         await db.commit()
     await callback.answer("Симпатия отправлена ❤️")
     if mutual:
+        await add_notification(callback.from_user.id, "💞 У тебя новое совпадение!")
+        await add_notification(target, "💞 У тебя новое совпадение!")
+        await award_achievement(callback.from_user.id, "first_match")
+        await award_achievement(target, "first_match")
         await notify_match(callback.from_user.id, target)
     elif new_like:
+        await add_notification(target, "💙 Тебе поставили новую симпатию.")
+        await award_achievement(callback.from_user.id, "first_like")
         await notify_incoming_like(target)
     await show_next_profile(callback.message, callback.from_user.id)
 
