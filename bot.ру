@@ -192,6 +192,16 @@ async def init_db():
             "INSERT OR IGNORE INTO testers(user_id) VALUES (?)",
             [(tester_id,) for tester_id in TESTER_IDS]
         )
+        # Remove stale self-enrollments from older builds. Only the configured
+        # tester allowlist remains; administrators are authorized separately.
+        if TESTER_IDS:
+            placeholders = ",".join("?" for _ in TESTER_IDS)
+            await db.execute(
+                f"DELETE FROM testers WHERE user_id NOT IN ({placeholders})",
+                tuple(TESTER_IDS)
+            )
+        else:
+            await db.execute("DELETE FROM testers")
         await db.execute("""
             CREATE TABLE IF NOT EXISTS likes (
                 from_id INTEGER NOT NULL,
