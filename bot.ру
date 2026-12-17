@@ -57,6 +57,11 @@ class AdminBroadcast(StatesGroup):
     confirming = State()
 
 
+class AdminModeration(StatesGroup):
+    waiting_reason = State()
+    confirming = State()
+
+
 def kb(rows):
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -198,6 +203,10 @@ async def init_db():
             await db.execute("ALTER TABLE reports ADD COLUMN admin_reply TEXT DEFAULT ''")
 
         await db.execute("CREATE TABLE IF NOT EXISTS blocked (user_id INTEGER PRIMARY KEY)")
+        blocked_info = await (await db.execute("PRAGMA table_info(blocked)")).fetchall()
+        blocked_columns = {row[1] for row in blocked_info}
+        if "expires_at" not in blocked_columns:
+            await db.execute("ALTER TABLE blocked ADD COLUMN expires_at TEXT")
         await db.execute("""
             CREATE TABLE IF NOT EXISTS rooms (
                 category TEXT PRIMARY KEY,
@@ -220,7 +229,11 @@ async def get_user(user_id):
 
 async def is_blocked(user_id):
     async with aiosqlite.connect(DB) as db:
-        cur = await db.execute("SELECT 1 FROM blocked WHERE user_id=?", (user_id,))
+        cur = await db.execute(
+            "SELECT 1 FROM blocked WHERE user_id=? "
+            "AND (expires_at IS NULL OR datetime(expires_at) > CURRENT_TIMESTAMP)",
+            (user_id,)
+        )
         return await cur.fetchone() is not None
 
 
@@ -695,7 +708,8 @@ async def next_profile(user_id):
               AND u.age_confirmed=1 AND u.active=1
               AND u.city IS NOT NULL AND TRIM(u.city) != ''
               AND LOWER(TRIM(u.city)) = LOWER(TRIM(?))
-              AND NOT EXISTS (SELECT 1 FROM blocked b WHERE b.user_id=u.user_id)
+              AND NOT EXISTS (SELECT 1 FROM blocked b WHERE b.user_id=u.user_id "
+              "AND (b.expires_at IS NULL OR datetime(b.expires_at) > CURRENT_TIMESTAMP))
               AND NOT EXISTS (SELECT 1 FROM likes l WHERE l.from_id=? AND l.to_id=u.user_id)
               AND NOT EXISTS (SELECT 1 FROM skipped s WHERE s.from_id=? AND s.to_id=u.user_id)
               AND NOT EXISTS (SELECT 1 FROM matches m
@@ -1317,9 +1331,209 @@ async def admin_profile_view(callback: CallbackQuery):
         "При сомнениях запроси уточнение или используй модерацию."
     )
     await send_profile_card(callback.message, user, own=True, reply_markup=kb([
+        [InlineKeyboardButton(text="⚠️ Предупреждение", callback_data=f"mod:warn:{target_id}")],
+        [InlineKeyboardButton(text="🗑 Удаление анкеты", callback_data=f"mod:delete:{target_id}")],
+        [InlineKeyboardButton(text="⏳ Временная блокировка", callback_data=f"mod:temp:{target_id}")],
         [InlineKeyboardButton(text="⬅️ К списку анкет", callback_data="admin:profiles:0")],
         [InlineKeyboardButton(text="🛡️ Админ-панель", callback_data="admin:home")]
     ]))
+
+
+@dp.callback_query(F.data.startswith("mod:"))
+async def admin_moderation_start(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("⛔ Только для администратора.", show_alert=True)
+        return
+    parts = callback.data.split(":")
+    if len(parts) != 3 or not parts[2].isdigit() or parts[1] not in ("warn", "delete", "temp"):
+        await callback.answer("Некорректное действие.", show_alert=True)
+        return
+    action, target_id = parts[1], int(parts[2])
+    if target_id == ADMIN_ID:
+        await callback.answer("Нельзя применять модерацию к администратору.", show_alert=True)
+        return
+    user = await get_user(target_id)
+    if not user:
+        await callback.answer("Пользователь не найден.", show_alert=True)
+        return
+    await state.clear()
+    await state.update_data(moderation_action=action, moderation_target=target_id)
+    await callback.answer()
+    if action == "temp":
+        await callback.message.answer(
+            f"⏳ Выбери срок блокировки для анкеты {user[1]}:",
+            reply_markup=kb([
+                [InlineKeyboardButton(text="1 час", callback_data="modduration:1")],
+                [InlineKeyboardButton(text="24 часа", callback_data="modduration:24")],
+                [InlineKeyboardButton(text="3 дня", callback_data="modduration:72")],
+                [InlineKeyboardButton(text="7 дней", callback_data="modduration:168")],
+                [InlineKeyboardButton(text="❌ Отмена", callback_data="modcancel")]
+            ])
+        )
+    else:
+        await state.set_state(AdminModeration.waiting_reason)
+        action_name = "предупреждения" if action == "warn" else "удаления анкеты"
+        await callback.message.answer(
+            f"Напиши причину {action_name} для пользователя {user[1]} (до 500 символов).\n"
+            "Для отмены отправь /cancel."
+        )
+
+
+@dp.callback_query(F.data.startswith("modduration:"))
+async def admin_moderation_duration(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("⛔ Только для администратора.", show_alert=True)
+        return
+    raw = callback.data.split(":", 1)[1]
+    if not raw.isdigit() or int(raw) not in (1, 24, 72, 168):
+        await callback.answer("Некорректный срок.", show_alert=True)
+        return
+    data = await state.get_data()
+    if data.get("moderation_action") != "temp" or not data.get("moderation_target"):
+        await callback.answer("Действие устарело. Открой анкету заново.", show_alert=True)
+        await state.clear()
+        return
+    await state.update_data(moderation_hours=int(raw))
+    await state.set_state(AdminModeration.waiting_reason)
+    await callback.answer()
+    await callback.message.answer(
+        f"Напиши причину блокировки на {raw} ч. (до 500 символов).\n"
+        "Для отмены отправь /cancel."
+    )
+
+
+@dp.callback_query(F.data == "modcancel")
+async def admin_moderation_cancel(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("⛔ Только для администратора.", show_alert=True)
+        return
+    await state.clear()
+    await callback.answer("Отменено.")
+    await callback.message.answer("Действие модерации отменено.", reply_markup=admin_menu())
+
+
+@dp.message(AdminModeration.waiting_reason)
+async def admin_moderation_reason(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        await state.clear()
+        return
+    reason = (message.text or "").strip()
+    if reason == "/cancel":
+        await state.clear()
+        await message.answer("Действие модерации отменено.", reply_markup=admin_menu())
+        return
+    if not reason or len(reason) > 500:
+        await message.answer("Укажи причину текстом до 500 символов или /cancel.")
+        return
+    data = await state.get_data()
+    action = data.get("moderation_action")
+    target_id = data.get("moderation_target")
+    if action not in ("warn", "delete", "temp") or not target_id:
+        await state.clear()
+        await message.answer("Данные действия не найдены. Открой анкету заново.")
+        return
+    target = await get_user(target_id)
+    if not target:
+        await state.clear()
+        await message.answer("Пользователь не найден.")
+        return
+    await state.update_data(moderation_reason=reason)
+    if action == "warn":
+        try:
+            await bot.send_message(
+                target_id,
+                "⚠️ ПРЕДУПРЕЖДЕНИЕ MOONDATE\n\n"
+                f"Причина: {reason}\n\n"
+                "Пожалуйста, исправь нарушение правил. При повторных нарушениях "
+                "могут быть применены дополнительные меры."
+            )
+        except Exception:
+            await message.answer("⚠️ Не удалось доставить предупреждение. Возможно, пользователь не открыл чат с ботом.")
+            await state.clear()
+            return
+        await state.clear()
+        await message.answer(f"✅ Предупреждение отправлено пользователю {target_id}.",
+                             reply_markup=admin_menu())
+        return
+    hours = data.get("moderation_hours", 0)
+    action_label = "удалить анкету" if action == "delete" else f"заблокировать на {hours} ч."
+    await state.set_state(AdminModeration.confirming)
+    await message.answer(
+        "⚠️ ПОДТВЕРЖДЕНИЕ МОДЕРАЦИИ\n\n"
+        f"Пользователь: {target[1]} (ID {target_id})\n"
+        f"Действие: {action_label}\n"
+        f"Причина: {reason}\n\nПодтвердить?",
+        reply_markup=kb([
+            [InlineKeyboardButton(text="✅ Подтвердить", callback_data="modconfirm")],
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="modcancel")]
+        ])
+    )
+
+
+@dp.callback_query(F.data == "modconfirm")
+async def admin_moderation_confirm(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("⛔ Только для администратора.", show_alert=True)
+        return
+    data = await state.get_data()
+    action = data.get("moderation_action")
+    target_id = data.get("moderation_target")
+    reason = data.get("moderation_reason")
+    if action not in ("delete", "temp") or not target_id or not reason:
+        await state.clear()
+        await callback.answer("Подтверждение устарело. Начни заново.", show_alert=True)
+        return
+    target = await get_user(target_id)
+    if not target:
+        await state.clear()
+        await callback.answer("Пользователь не найден.", show_alert=True)
+        return
+    await callback.answer()
+    if action == "delete":
+        async with aiosqlite.connect(DB) as db:
+            await db.execute("""
+                UPDATE users SET active=0, age_confirmed=0, age=0,
+                    nickname='Удалённая анкета', interests='', gender='',
+                    preference='', city='', about='', username='',
+                    media_type='', media_file_id=''
+                WHERE user_id=?
+            """, (target_id,))
+            await db.execute("DELETE FROM likes WHERE from_id=? OR to_id=?", (target_id, target_id))
+            await db.execute("DELETE FROM skipped WHERE from_id=? OR to_id=?", (target_id, target_id))
+            await db.execute("DELETE FROM matches WHERE user_a=? OR user_b=?", (target_id, target_id))
+            await db.commit()
+        notice = (
+            "🗑 ТВОЯ АНКЕТА MOONDATE УДАЛЕНА МОДЕРАТОРОМ\n\n"
+            f"Причина: {reason}\n\n"
+            "Если считаешь это ошибкой, можешь обратиться к администрации."
+        )
+        result_text = f"🗑 Анкета пользователя {target_id} удалена, данные анкеты очищены."
+    else:
+        hours = int(data.get("moderation_hours", 0))
+        if hours not in (1, 24, 72, 168):
+            await state.clear()
+            await callback.answer("Срок блокировки некорректен.", show_alert=True)
+            return
+        async with aiosqlite.connect(DB) as db:
+            await db.execute("""
+                INSERT INTO blocked(user_id, expires_at) VALUES (?, datetime('now', ?))
+                ON CONFLICT(user_id) DO UPDATE SET expires_at=excluded.expires_at
+                WHERE blocked.expires_at IS NOT NULL
+            """, (target_id, f"+{hours} hours"))
+            await db.commit()
+        notice = (
+            "⏳ ДОСТУП К MOONDATE ВРЕМЕННО ОГРАНИЧЕН\n\n"
+            f"Срок: {hours} ч.\nПричина: {reason}\n\n"
+            "После окончания срока доступ восстановится автоматически."
+        )
+        result_text = f"⏳ Пользователь {target_id} заблокирован на {hours} ч."
+    try:
+        await bot.send_message(target_id, notice)
+        delivery = "Уведомление доставлено."
+    except Exception:
+        delivery = "Не удалось доставить уведомление (возможно, пользователь не открывал чат с ботом)."
+    await state.clear()
+    await callback.message.answer(f"✅ {result_text}\n{delivery}", reply_markup=admin_menu())
 
 
 @dp.callback_query(F.data == "admin:broadcast")
