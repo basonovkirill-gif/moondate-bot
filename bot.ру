@@ -28,7 +28,7 @@ SUBSCRIPTION_CHAT_ID = -1005996215141
 SUBSCRIPTION_URL = "https://t.me/+LMx6b1E5oEVkZjVi"
 MIN_AGE = 13
 MAX_AGE = 99
-VERSION = "5.1 TEST"
+VERSION = "5.2 TEST"
 
 logging.basicConfig(level=logging.INFO)
 bot = Bot(TOKEN)
