@@ -681,7 +681,7 @@ def age_range_for(age):
 
 async def next_profile(user_id):
     me = await get_user(user_id)
-    if not me or not me[3] or not me[10]:
+    if not me or not me[3] or not me[10] or not (me[7] or "").strip():
         return None
     min_age, max_age = age_range_for(me[4])
     async with aiosqlite.connect(DB) as db:
@@ -692,14 +692,16 @@ async def next_profile(user_id):
             FROM users u
             WHERE u.user_id != ? AND u.age BETWEEN ? AND ?
               AND u.age_confirmed=1 AND u.active=1
+              AND u.city IS NOT NULL AND TRIM(u.city) != ''
+              AND LOWER(TRIM(u.city)) = LOWER(TRIM(?))
               AND NOT EXISTS (SELECT 1 FROM blocked b WHERE b.user_id=u.user_id)
               AND NOT EXISTS (SELECT 1 FROM likes l WHERE l.from_id=? AND l.to_id=u.user_id)
               AND NOT EXISTS (SELECT 1 FROM skipped s WHERE s.from_id=? AND s.to_id=u.user_id)
               AND NOT EXISTS (SELECT 1 FROM matches m
                     WHERE (m.user_a=? AND m.user_b=u.user_id)
                        OR (m.user_b=? AND m.user_a=u.user_id))
-            ORDER BY RANDOM() LIMIT 30
-        """, (user_id, min_age, max_age, user_id, user_id, user_id, user_id))
+            ORDER BY RANDOM()
+        """, (user_id, min_age, max_age, me[7], user_id, user_id, user_id, user_id))
         candidates = await cur.fetchall()
     for candidate in candidates:
         if mutually_compatible(me, candidate):
@@ -708,9 +710,21 @@ async def next_profile(user_id):
 
 
 async def show_next_profile(message, user_id):
+    me = await get_user(user_id)
+    if not me or not (me[7] or "").strip():
+        await message.answer(
+            "🏙️ Чтобы смотреть анкеты из своего города, сначала укажи город в анкете. "
+            "Открой «✏️ Изменить» и заполни поле города.",
+            reply_markup=main_menu()
+        )
+        return
     candidate = await next_profile(user_id)
     if not candidate:
-        await message.answer("Пока больше нет подходящих анкет. Загляни позже.", reply_markup=main_menu())
+        await message.answer(
+            "Пока нет подходящих анкет из твоего города и выбранной возрастной группы. "
+            "Покажем новые, когда они появятся.",
+            reply_markup=main_menu()
+        )
         return
     await send_profile_card(
         message, candidate,
