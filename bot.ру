@@ -1616,7 +1616,8 @@ async def admin_broadcast_confirm(callback: CallbackQuery, state: FSMContext):
     async with aiosqlite.connect(DB) as db:
         rows = await (await db.execute(
             "SELECT u.user_id FROM users u WHERE u.active=1 "
-            "AND NOT EXISTS (SELECT 1 FROM blocked b WHERE b.user_id=u.user_id)"
+            "AND NOT EXISTS (SELECT 1 FROM blocked b WHERE b.user_id=u.user_id "
+            "AND (b.expires_at IS NULL OR datetime(b.expires_at) > CURRENT_TIMESTAMP))"
         )).fetchall()
     sent = 0
     failed = 0
