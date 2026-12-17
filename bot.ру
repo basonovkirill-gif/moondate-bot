@@ -701,6 +701,121 @@ async def skip_profile(callback: CallbackQuery):
     await show_next_profile(callback.message, callback.from_user.id)
 
 
+async def incoming_like_counts(user_id):
+    async with aiosqlite.connect(DB) as db:
+        rows = await (await db.execute("""
+            SELECT u.gender, COUNT(*)
+            FROM likes l JOIN users u ON u.user_id=l.from_id
+            WHERE l.to_id=? AND u.active=1
+              AND NOT EXISTS (
+                SELECT 1 FROM matches m
+                WHERE (m.user_a=l.from_id AND m.user_b=l.to_id)
+                   OR (m.user_b=l.from_id AND m.user_a=l.to_id)
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM skipped s
+                WHERE s.from_id=l.to_id AND s.to_id=l.from_id
+              )
+            GROUP BY u.gender
+        """, (user_id,))).fetchall()
+    return {gender or "Не указывать": count for gender, count in rows}
+
+
+def russian_count(number, forms):
+    last_two = number % 100
+    last = number % 10
+    if 11 <= last_two <= 14:
+        return forms[2]
+    if last == 1:
+        return forms[0]
+    if 2 <= last <= 4:
+        return forms[1]
+    return forms[2]
+
+
+def incoming_likes_text(counts):
+    parts = []
+    for gender, forms in (
+        ("Парень", ("парню", "парням", "парням")),
+        ("Девушка", ("девушке", "девушкам", "девушкам")),
+        ("Не указывать", ("пользователю", "пользователям", "пользователям"))
+    ):
+        count = counts.get(gender, 0)
+        if count:
+            parts.append(f"{count} {russian_count(count, forms)}")
+    if not parts:
+        return ""
+    if len(parts) == 1:
+        return f"Твоя анкета понравилась {parts[0]}!"
+    return "Твою анкету лайкнули:\n" + "\n".join(f"• {part}" for part in parts)
+
+
+async def notify_incoming_like(user_id):
+    counts = await incoming_like_counts(user_id)
+    if not sum(counts.values()):
+        return
+    try:
+        await bot.send_message(
+            user_id,
+            "❤️ " + incoming_likes_text(counts) + "\n\nПоказать анкеты?",
+            reply_markup=kb([
+                [InlineKeyboardButton(text="👀 1. Покажи", callback_data="incoming:show")],
+                [InlineKeyboardButton(text="🙈 2. Игнор", callback_data="incoming:ignore")]
+            ])
+        )
+    except Exception:
+        logging.info("Could not notify user %s about incoming likes", user_id)
+
+
+@dp.callback_query(F.data == "incoming:show")
+async def show_incoming_liker(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    async with aiosqlite.connect(DB) as db:
+        row = await (await db.execute("""
+            SELECT u.user_id, u.nickname, u.interests, u.age_confirmed, u.age,
+                   u.gender, u.preference, u.city, u.about, u.username, u.active,
+                   u.media_type, u.media_file_id
+            FROM likes l JOIN users u ON u.user_id=l.from_id
+            WHERE l.to_id=? AND u.active=1
+              AND NOT EXISTS (
+                SELECT 1 FROM matches m
+                WHERE (m.user_a=l.from_id AND m.user_b=l.to_id)
+                   OR (m.user_b=l.from_id AND m.user_a=l.to_id)
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM skipped s
+                WHERE s.from_id=l.to_id AND s.to_id=l.from_id
+              )
+            ORDER BY l.created_at ASC LIMIT 1
+        """, (user_id,))).fetchone()
+    await callback.answer()
+    if not row:
+        await callback.message.answer("Новых лайков пока нет.", reply_markup=main_menu())
+        return
+    await send_profile_card(
+        callback.message, row,
+        reply_markup=kb([[
+            InlineKeyboardButton(text="❤️ Нравится", callback_data=f"like:{row[0]}"),
+            InlineKeyboardButton(text="👎 Пропустить", callback_data=f"skip:{row[0]}")
+        ], [InlineKeyboardButton(text="🏠 Меню", callback_data="home")]])
+    )
+
+
+@dp.callback_query(F.data == "incoming:ignore")
+async def ignore_incoming_likes(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    async with aiosqlite.connect(DB) as db:
+        await db.execute("""
+            INSERT OR IGNORE INTO skipped (from_id, to_id)
+            SELECT ?, l.from_id
+            FROM likes l JOIN users u ON u.user_id=l.from_id
+            WHERE l.to_id=? AND u.active=1
+        """, (user_id, user_id))
+        await db.commit()
+    await callback.answer("Текущие лайки скрыты.")
+    await callback.message.answer("Хорошо, текущие лайки скрыты.", reply_markup=main_menu())
+
+
 async def notify_match(user_a, user_b):
     a = await get_user(user_a)
     b = await get_user(user_b)
@@ -746,8 +861,11 @@ async def like_profile(callback: CallbackQuery):
         await callback.answer("Эта анкета больше недоступна.", show_alert=True)
         return
     async with aiosqlite.connect(DB) as db:
-        await db.execute("INSERT OR IGNORE INTO likes (from_id, to_id) VALUES (?, ?)",
-                         (callback.from_user.id, target))
+        cur_insert = await db.execute(
+            "INSERT OR IGNORE INTO likes (from_id, to_id) VALUES (?, ?)",
+            (callback.from_user.id, target)
+        )
+        new_like = cur_insert.rowcount > 0
         cur = await db.execute("SELECT 1 FROM likes WHERE from_id=? AND to_id=?",
                                (target, callback.from_user.id))
         mutual = await cur.fetchone() is not None
@@ -758,6 +876,8 @@ async def like_profile(callback: CallbackQuery):
     await callback.answer("Симпатия отправлена ❤️")
     if mutual:
         await notify_match(callback.from_user.id, target)
+    elif new_like:
+        await notify_incoming_like(target)
     await show_next_profile(callback.message, callback.from_user.id)
 
 
