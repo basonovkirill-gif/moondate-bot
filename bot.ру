@@ -99,6 +99,12 @@ def main_menu():
             InlineKeyboardButton(text="🛡️ Безопасность", callback_data="safety"),
             InlineKeyboardButton(text="🗑 Удалить анкету", callback_data="delete")
         ],
+        [InlineKeyboardButton(text="🔔 Уведомления", callback_data="notifications"),
+         InlineKeyboardButton(text="🎵 Музыка", callback_data="feature:music")],
+        [InlineKeyboardButton(text="🏆 Достижения", callback_data="achievements"),
+         InlineKeyboardButton(text="❔ Вопрос дня", callback_data="feature:daily")],
+        [InlineKeyboardButton(text="🎨 Оформление", callback_data="feature:theme"),
+         InlineKeyboardButton(text="🛡 Приватность", callback_data="feature:privacy")],
         [InlineKeyboardButton(text="💎 Premium на 7 дней · 5 ⭐", callback_data="premium")]
     ])
 
@@ -170,7 +176,12 @@ async def init_db():
             "media_file_id": "TEXT DEFAULT ''",
             "last_seen_at": "TEXT",
             "reminder_sent_at": "TEXT",
-            "premium_until": "TEXT"
+            "premium_until": "TEXT",
+            "music": "TEXT DEFAULT ''",
+            "daily_answer": "TEXT DEFAULT ''",
+            "profile_theme": "TEXT DEFAULT 'moon'",
+            "profile_visible": "INTEGER DEFAULT 1",
+            "notifications_enabled": "INTEGER DEFAULT 1"
         }
         for name, definition in migrations.items():
             if name not in columns:
@@ -278,6 +289,22 @@ async def init_db():
                 recipient_id INTEGER NOT NULL,
                 body TEXT NOT NULL,
                 created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS notifications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                body TEXT NOT NULL,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS achievements (
+                user_id INTEGER NOT NULL,
+                code TEXT NOT NULL,
+                earned_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (user_id, code)
             )
         """)
         await db.commit()
@@ -2442,6 +2469,164 @@ async def skip_step(message: Message, state: FSMContext):
         await complete_registration(message, state)
     else:
         await message.answer("Сейчас пропустить этот шаг нельзя.")
+
+
+
+class FeatureInput(StatesGroup):
+    music = State()
+    daily = State()
+
+
+async def add_notification(user_id, body):
+    async with aiosqlite.connect(DB) as db:
+        await db.execute("INSERT INTO notifications(user_id,body) VALUES (?,?)", (user_id, body[:500]))
+        await db.commit()
+
+
+async def award_achievement(user_id, code):
+    async with aiosqlite.connect(DB) as db:
+        await db.execute("INSERT OR IGNORE INTO achievements(user_id,code) VALUES (?,?)", (user_id, code))
+        await db.commit()
+
+
+@dp.callback_query(F.data == "notifications")
+async def notifications_center(callback: CallbackQuery):
+    async with aiosqlite.connect(DB) as db:
+        rows = await (await db.execute("SELECT body,created_at FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 20",
+                                       (callback.from_user.id,))).fetchall()
+    await callback.answer()
+    if not rows:
+        await callback.message.answer("🔔 Пока уведомлений нет.", reply_markup=main_menu())
+        return
+    for body, created in rows:
+        await callback.message.answer("🔔 " + body + "\n🕒 " + created)
+
+
+@dp.callback_query(F.data == "feature:music")
+async def feature_music(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await state.set_state(FeatureInput.music)
+    await callback.answer()
+    await callback.message.answer("🎵 Напиши любимых исполнителей или жанры (до 120 символов). Для отмены — /cancel.")
+
+
+@dp.message(FeatureInput.music)
+async def save_music(message: Message, state: FSMContext):
+    value = (message.text or "").strip()
+    if value == "/cancel":
+        await state.clear()
+        await message.answer("Отменено.", reply_markup=main_menu())
+        return
+    if not value or len(value) > 120:
+        await message.answer("Напиши до 120 символов.")
+        return
+    async with aiosqlite.connect(DB) as db:
+        await db.execute("UPDATE users SET music=? WHERE user_id=?", (value, message.from_user.id))
+        await db.commit()
+    await state.clear()
+    await message.answer("🎧 Музыкальный профиль обновлён.", reply_markup=main_menu())
+
+
+@dp.callback_query(F.data == "feature:daily")
+async def feature_daily(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await state.set_state(FeatureInput.daily)
+    await callback.answer()
+    await callback.message.answer("❔ Вопрос дня: какое занятие помогает тебе лучше всего расслабиться?\nОтвет до 180 символов или /cancel.")
+
+
+@dp.message(FeatureInput.daily)
+async def save_daily(message: Message, state: FSMContext):
+    value = (message.text or "").strip()
+    if value == "/cancel":
+        await state.clear()
+        await message.answer("Ответ не изменён.", reply_markup=main_menu())
+        return
+    if not value or len(value) > 180:
+        await message.answer("Ответ должен быть до 180 символов.")
+        return
+    async with aiosqlite.connect(DB) as db:
+        await db.execute("UPDATE users SET daily_answer=? WHERE user_id=?", (value, message.from_user.id))
+        await db.commit()
+    await award_achievement(message.from_user.id, "daily_answer")
+    await state.clear()
+    await message.answer("Ответ дня сохранён.", reply_markup=main_menu())
+
+
+@dp.callback_query(F.data == "achievements")
+async def achievements_page(callback: CallbackQuery):
+    uid = callback.from_user.id
+    user = await get_user(uid)
+    if user and user[3]:
+        await award_achievement(uid, "profile_created")
+    async with aiosqlite.connect(DB) as db:
+        rows = await (await db.execute("SELECT code,earned_at FROM achievements WHERE user_id=? ORDER BY earned_at DESC",
+                                       (uid,))).fetchall()
+    labels = {"profile_created": "🌙 Первая анкета", "first_like": "💙 Первая симпатия",
+              "first_match": "💞 Первое совпадение", "daily_answer": "❔ Ответил на вопрос дня"}
+    body = "\n".join("• " + labels.get(code, code) + " — " + when for code, when in rows)
+    await callback.answer()
+    await callback.message.answer("🏆 ДОСТИЖЕНИЯ\n\n" + (body or "Пока нет достижений."), reply_markup=main_menu())
+
+
+@dp.callback_query(F.data == "feature:theme")
+async def feature_theme(callback: CallbackQuery):
+    await callback.answer()
+    await callback.message.answer("🎨 Выбери оформление анкеты:",
+        reply_markup=kb([
+            [InlineKeyboardButton(text="🌙 Лунная", callback_data="theme:moon")],
+            [InlineKeyboardButton(text="💙 Синяя", callback_data="theme:blue")],
+            [InlineKeyboardButton(text="💜 Фиолетовая", callback_data="theme:violet")]
+        ]))
+
+
+@dp.callback_query(F.data.startswith("theme:"))
+async def set_theme(callback: CallbackQuery):
+    value = callback.data.split(":", 1)[1]
+    if value not in ("moon", "blue", "violet"):
+        await callback.answer("Неизвестная тема.", show_alert=True)
+        return
+    async with aiosqlite.connect(DB) as db:
+        await db.execute("UPDATE users SET profile_theme=? WHERE user_id=?", (value, callback.from_user.id))
+        await db.commit()
+    await callback.answer("Оформление сохранено.")
+
+
+@dp.callback_query(F.data == "feature:privacy")
+async def feature_privacy(callback: CallbackQuery):
+    async with aiosqlite.connect(DB) as db:
+        row = await (await db.execute("SELECT profile_visible,notifications_enabled FROM users WHERE user_id=?",
+                                      (callback.from_user.id,))).fetchone()
+    visible, notifications = row if row else (1, 1)
+    await callback.answer()
+    await callback.message.answer(
+        "🛡 ПРИВАТНОСТЬ\nАнкета: " + ("видна" if visible else "скрыта") +
+        "\nУведомления: " + ("включены" if notifications else "выключены"),
+        reply_markup=kb([
+            [InlineKeyboardButton(text="👁 Скрыть / показать анкету", callback_data="feature:visibility")],
+            [InlineKeyboardButton(text="🔔 Вкл. / выкл. уведомления", callback_data="feature:notify")]
+        ])
+    )
+
+
+@dp.callback_query(F.data == "feature:visibility")
+async def feature_visibility(callback: CallbackQuery):
+    async with aiosqlite.connect(DB) as db:
+        await db.execute("UPDATE users SET profile_visible=CASE WHEN profile_visible=1 THEN 0 ELSE 1 END WHERE user_id=?",
+                         (callback.from_user.id,))
+        await db.commit()
+    await callback.answer("Видимость обновлена.")
+    await feature_privacy(callback)
+
+
+@dp.callback_query(F.data == "feature:notify")
+async def feature_notify(callback: CallbackQuery):
+    async with aiosqlite.connect(DB) as db:
+        await db.execute("UPDATE users SET notifications_enabled=CASE WHEN notifications_enabled=1 THEN 0 ELSE 1 END WHERE user_id=?",
+                         (callback.from_user.id,))
+        await db.commit()
+    await callback.answer("Настройка обновлена.")
+    await feature_privacy(callback)
 
 
 @dp.message()
