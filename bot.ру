@@ -88,6 +88,7 @@ def admin_menu():
         [InlineKeyboardButton(text="📋 Все жалобы", callback_data="admin:reports")],
         [InlineKeyboardButton(text="🆕 Новые жалобы", callback_data="admin:new")],
         [InlineKeyboardButton(text="📊 Статистика", callback_data="admin:stats")],
+        [InlineKeyboardButton(text="👥 Все зарегистрированные анкеты", callback_data="admin:profiles:0")],
         [InlineKeyboardButton(text="📢 Рассылка участникам", callback_data="admin:broadcast")],
         [InlineKeyboardButton(text="🏠 Главное меню бота", callback_data="admin:home")]
     ])
@@ -1222,6 +1223,103 @@ async def admin_command(message: Message):
     if not await admin_only(message):
         return
     await message.answer("🛡️ АДМИН-ПАНЕЛЬ MOONDATE", reply_markup=admin_menu())
+
+
+async def send_admin_profiles_page(message, page=0):
+    page_size = 8
+    page = max(0, page)
+    async with aiosqlite.connect(DB) as db:
+        total = (await (await db.execute(
+            "SELECT COUNT(*) FROM users WHERE age_confirmed=1"
+        )).fetchone())[0]
+        rows = await (await db.execute("""
+            SELECT u.user_id, u.nickname, u.age, u.gender, u.city, u.active,
+                   EXISTS(SELECT 1 FROM blocked b WHERE b.user_id=u.user_id)
+            FROM users u
+            WHERE u.age_confirmed=1
+            ORDER BY u.active DESC, u.nickname COLLATE NOCASE
+            LIMIT ? OFFSET ?
+        """, (page_size, page * page_size))).fetchall()
+    if not rows and page > 0:
+        await message.answer("Эта страница уже недоступна.")
+        return
+    if not rows:
+        await message.answer("📭 Зарегистрированных анкет пока нет.", reply_markup=admin_menu())
+        return
+    pages = max(1, (total + page_size - 1) // page_size)
+    buttons = []
+    for user_id, nickname, age, gender, city, active, blocked in rows:
+        status = "⛔" if blocked else ("🟢" if active else "⚪")
+        label = f"{status} {nickname[:18]} · {age} · {city or 'город не указан'}"
+        buttons.append([InlineKeyboardButton(
+            text=label[:60], callback_data=f"admin:profile:{user_id}"
+        )])
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="⬅️ Назад", callback_data=f"admin:profiles:{page-1}"))
+    nav.append(InlineKeyboardButton(text=f"{page+1}/{pages}", callback_data="admin:profiles:noop"))
+    if page + 1 < pages:
+        nav.append(InlineKeyboardButton(text="Вперёд ➡️", callback_data=f"admin:profiles:{page+1}"))
+    buttons.append(nav)
+    buttons.append([InlineKeyboardButton(text="↩️ В админ-панель", callback_data="admin:home")])
+    await message.answer(
+        f"👥 ЗАРЕГИСТРИРОВАННЫЕ АНКЕТЫ\n"
+        f"Всего: {total}\n"
+        "🟢 активна · ⚪ отключена · ⛔ заблокирована\n\n"
+        "Выбери анкету для проверки:",
+        reply_markup=kb(buttons)
+    )
+
+
+@dp.callback_query(F.data.startswith("admin:profiles:"))
+async def admin_profiles_page(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("⛔ Только для администратора.", show_alert=True)
+        return
+    raw_page = callback.data.rsplit(":", 1)[1]
+    if raw_page == "noop":
+        await callback.answer()
+        return
+    if not raw_page.isdigit():
+        await callback.answer("Некорректная страница.", show_alert=True)
+        return
+    await callback.answer()
+    await send_admin_profiles_page(callback.message, int(raw_page))
+
+
+@dp.callback_query(F.data.startswith("admin:profile:"))
+async def admin_profile_view(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("⛔ Только для администратора.", show_alert=True)
+        return
+    raw_id = callback.data.rsplit(":", 1)[1]
+    if not raw_id.isdigit():
+        await callback.answer("Некорректная анкета.", show_alert=True)
+        return
+    target_id = int(raw_id)
+    user = await get_user(target_id)
+    if not user or not user[3]:
+        await callback.answer("Анкета не найдена.", show_alert=True)
+        return
+    async with aiosqlite.connect(DB) as db:
+        blocked = await (await db.execute(
+            "SELECT 1 FROM blocked WHERE user_id=?", (target_id,)
+        )).fetchone()
+    status = "⛔ Заблокирована" if blocked else ("🟢 Активна" if user[10] else "⚪ Отключена")
+    username = f"@{user[9]}" if user[9] else "не указан"
+    await callback.answer()
+    await callback.message.answer(
+        f"🛡️ ПРОВЕРКА АНКЕТЫ\n"
+        f"Telegram ID: {target_id}\n"
+        f"Username: {username}\n"
+        f"Статус: {status}\n\n"
+        "Возраст указан самим пользователем и не подтверждён документально. "
+        "При сомнениях запроси уточнение или используй модерацию."
+    )
+    await send_profile_card(callback.message, user, own=True, reply_markup=kb([
+        [InlineKeyboardButton(text="⬅️ К списку анкет", callback_data="admin:profiles:0")],
+        [InlineKeyboardButton(text="🛡️ Админ-панель", callback_data="admin:home")]
+    ]))
 
 
 @dp.callback_query(F.data == "admin:broadcast")
