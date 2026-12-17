@@ -182,6 +182,21 @@ async def begin_profile(message, state):
     )
 
 
+@dp.message(Command("chatid"))
+async def show_chat_id(message: Message):
+    if message.chat.type == "private":
+        await message.answer(
+            "ℹ️ Эту команду нужно выполнить прямо в группе Moon Date Chat."
+        )
+        return
+
+    await message.answer(
+        f"🆔 ID этого чата: `{message.chat.id}`\n\n"
+        "Скопируй число и отправь его сюда, в личку боту или ChatGPT.",
+        parse_mode="Markdown"
+    )
+
+
 @dp.message(CommandStart())
 async def start(message: Message, state: FSMContext):
     await state.clear()
