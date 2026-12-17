@@ -21,7 +21,7 @@ DB = "moondate.db"
 SUBSCRIPTION_CHAT_ID = -1005996215141
 SUBSCRIPTION_URL = "https://t.me/+LMx6b1E5oEVkZjVi"
 MIN_AGE = 13
-MAX_AGE = 120
+MAX_AGE = 99
 VERSION = "5.1 TEST"
 
 logging.basicConfig(level=logging.INFO)
@@ -405,7 +405,7 @@ async def check_subscription(callback: CallbackQuery, state: FSMContext):
 async def enter_age(message: Message, state: FSMContext):
     raw = (message.text or "").strip()
     if not raw.isdigit() or not MIN_AGE <= int(raw) <= MAX_AGE:
-        await message.answer("Введи возраст числом от 13 до 120.")
+        await message.answer("Введи возраст числом от 13 до 99.")
         return
     await state.update_data(age=int(raw))
     await state.set_state(Registration.nickname)
@@ -676,7 +676,7 @@ def age_range_for(age):
     # Never mix minors with adults. Within each group, show only +/- one year.
     if age < 18:
         return max(13, age - 1), min(17, age + 1)
-    return max(18, age - 1), min(120, age + 1)
+    return max(18, age - 1), min(99, age + 1)
 
 
 async def next_profile(user_id):
