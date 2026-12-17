@@ -840,13 +840,11 @@ async def report(message: Message):
         await message.answer("Использование: /report описание проблемы")
         return
     async with aiosqlite.connect(DB) as db:
-        await db.execute("INSERT INTO reports (reporter, reason) VALUES (?, ?)",
-                         (message.from_user.id, reason[:500]))
+        cur = await db.execute("INSERT INTO reports (reporter, reason) VALUES (?, ?)",
+                               (message.from_user.id, reason[:500]))
+        report_id = cur.lastrowid
         await db.commit()
     try:
-        async with aiosqlite.connect(DB) as db:
-            cur = await db.execute("SELECT last_insert_rowid()")
-            report_id = (await cur.fetchone())[0]
         await bot.send_message(
             ADMIN_ID,
             f"🚩 НОВАЯ ЖАЛОБА №{report_id}\n"
