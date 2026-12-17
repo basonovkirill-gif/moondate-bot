@@ -46,6 +46,10 @@ class WordGame(StatesGroup):
     waiting = State()
 
 
+class AdminReply(StatesGroup):
+    waiting = State()
+
+
 def kb(rows):
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -59,6 +63,25 @@ def main_menu():
         [InlineKeyboardButton(text="✏️ Редактировать анкету", callback_data="edit")],
         [InlineKeyboardButton(text="🛡️ Безопасность", callback_data="safety")],
         [InlineKeyboardButton(text="🗑 Удалить анкету", callback_data="delete")]
+    ])
+
+
+def admin_menu():
+    return kb([
+        [InlineKeyboardButton(text="📋 Все жалобы", callback_data="admin:reports")],
+        [InlineKeyboardButton(text="🆕 Новые жалобы", callback_data="admin:new")],
+        [InlineKeyboardButton(text="📊 Статистика", callback_data="admin:stats")],
+        [InlineKeyboardButton(text="🏠 Главное меню бота", callback_data="admin:home")]
+    ])
+
+
+def report_actions(report_id, reporter_id):
+    return kb([
+        [InlineKeyboardButton(text="🔍 Рассмотреть", callback_data=f"report:review:{report_id}")],
+        [InlineKeyboardButton(text="✉️ Ответить", callback_data=f"report:reply:{report_id}")],
+        [InlineKeyboardButton(text="❌ Отклонить", callback_data=f"report:reject:{report_id}")],
+        [InlineKeyboardButton(text="⛔ Заблокировать автора жалобы", callback_data=f"report:ban:{report_id}")],
+        [InlineKeyboardButton(text="↩️ К жалобам", callback_data="admin:reports")]
     ])
 
 
@@ -139,6 +162,15 @@ async def init_db():
                 reason TEXT
             )
         """)
+        report_info = await (await db.execute("PRAGMA table_info(reports)")).fetchall()
+        report_columns = {row[1] for row in report_info}
+        if "status" not in report_columns:
+            await db.execute("ALTER TABLE reports ADD COLUMN status TEXT DEFAULT 'new'")
+        if "handled_by" not in report_columns:
+            await db.execute("ALTER TABLE reports ADD COLUMN handled_by INTEGER")
+        if "admin_reply" not in report_columns:
+            await db.execute("ALTER TABLE reports ADD COLUMN admin_reply TEXT DEFAULT ''")
+
         await db.execute("CREATE TABLE IF NOT EXISTS blocked (user_id INTEGER PRIMARY KEY)")
         await db.execute("""
             CREATE TABLE IF NOT EXISTS rooms (
@@ -812,7 +844,16 @@ async def report(message: Message):
                          (message.from_user.id, reason[:500]))
         await db.commit()
     try:
-        await bot.send_message(ADMIN_ID, f"🚩 Жалоба\nОт: {message.from_user.id}\nПричина: {reason[:500]}")
+        async with aiosqlite.connect(DB) as db:
+            cur = await db.execute("SELECT last_insert_rowid()")
+            report_id = (await cur.fetchone())[0]
+        await bot.send_message(
+            ADMIN_ID,
+            f"🚩 НОВАЯ ЖАЛОБА №{report_id}\n"
+            f"Отправитель: {message.from_user.id}\n"
+            f"Причина: {reason[:500]}\n\nСтатус: 🆕 Новая",
+            reply_markup=report_actions(report_id, message.from_user.id)
+        )
     except Exception:
         logging.exception("Could not deliver report to admin")
     await message.answer("Жалоба отправлена модератору.")
@@ -827,19 +868,163 @@ async def self_block(message: Message):
     await message.answer("Твой доступ отключён. Для разблокировки обратись к модератору.")
 
 
+@dp.message(Command("admin"))
+async def admin_command(message: Message):
+    if not await admin_only(message):
+        return
+    await message.answer("🛡️ АДМИН-ПАНЕЛЬ MOONDATE", reply_markup=admin_menu())
+
+
 @dp.message(Command("reports"))
 async def reports(message: Message):
     if not await admin_only(message):
         return
+    await send_admin_reports(message.answer, "all")
+
+
+async def send_admin_reports(answer, mode="all"):
     async with aiosqlite.connect(DB) as db:
-        rows = await (await db.execute(
-            "SELECT id, reporter, reason FROM reports ORDER BY id DESC LIMIT 15"
-        )).fetchall()
+        if mode == "new":
+            query = "SELECT id, reporter, reason, status FROM reports WHERE status='new' ORDER BY id DESC LIMIT 20"
+            rows = await (await db.execute(query)).fetchall()
+        else:
+            rows = await (await db.execute(
+                "SELECT id, reporter, reason, status FROM reports ORDER BY id DESC LIMIT 20"
+            )).fetchall()
     if not rows:
-        await message.answer("Жалоб пока нет.")
+        await answer("📭 Жалоб пока нет.")
         return
-    for rid, reporter, reason in rows:
-        await message.answer(f"🚩 Жалоба №{rid}\nОтправитель: {reporter}\nПричина: {reason}")
+    labels = {"new": "🆕 Новая", "review": "🔍 Рассматривается",
+              "rejected": "❌ Отклонена", "answered": "✉️ Ответ отправлен",
+              "blocked": "⛔ Пользователь заблокирован"}
+    for rid, reporter, reason, status in rows:
+        await answer(
+            f"🚩 Жалоба №{rid}\nОтправитель: {reporter}\n"
+            f"Причина: {reason}\nСтатус: {labels.get(status, status or '🆕 Новая')}",
+            reply_markup=report_actions(rid, reporter)
+        )
+
+
+@dp.callback_query(F.data.startswith("admin:"))
+async def admin_panel_callbacks(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("⛔ Только для администратора.", show_alert=True)
+        return
+    action = callback.data.split(":", 1)[1]
+    await callback.answer()
+    if action == "home":
+        await callback.message.answer("Главное меню MoonDate:", reply_markup=main_menu())
+    elif action == "reports":
+        await send_admin_reports(callback.message.answer, "all")
+    elif action == "new":
+        await send_admin_reports(callback.message.answer, "new")
+    elif action == "stats":
+        async with aiosqlite.connect(DB) as db:
+            users = (await (await db.execute("SELECT COUNT(*) FROM users WHERE active=1")).fetchone())[0]
+            total = (await (await db.execute("SELECT COUNT(*) FROM reports")).fetchone())[0]
+            new = (await (await db.execute("SELECT COUNT(*) FROM reports WHERE status='new'")).fetchone())[0]
+            reviewing = (await (await db.execute("SELECT COUNT(*) FROM reports WHERE status='review'")).fetchone())[0]
+        await callback.message.answer(
+            f"📊 СТАТИСТИКА\nАктивных анкет: {users}\n"
+            f"Всего жалоб: {total}\nНовых: {new}\nНа рассмотрении: {reviewing}",
+            reply_markup=admin_menu()
+        )
+
+
+@dp.callback_query(F.data.startswith("report:"))
+async def report_action(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("⛔ Только для администратора.", show_alert=True)
+        return
+    parts = callback.data.split(":")
+    if len(parts) != 3 or not parts[2].isdigit():
+        await callback.answer("Некорректная жалоба.", show_alert=True)
+        return
+    action, report_id = parts[1], int(parts[2])
+    async with aiosqlite.connect(DB) as db:
+        row = await (await db.execute(
+            "SELECT reporter, reason, status FROM reports WHERE id=?", (report_id,)
+        )).fetchone()
+        if not row:
+            await callback.answer("Жалоба не найдена.", show_alert=True)
+            return
+        reporter, reason, status = row
+        if action == "review":
+            await db.execute("UPDATE reports SET status='review', handled_by=? WHERE id=?",
+                             (ADMIN_ID, report_id))
+            await db.commit()
+            await callback.answer("Жалоба взята в работу.")
+            await callback.message.answer(f"🔍 Жалоба №{report_id} рассматривается.\nОт: {reporter}\nПричина: {reason}",
+                                          reply_markup=report_actions(report_id, reporter))
+        elif action == "reject":
+            await db.execute("UPDATE reports SET status='rejected', handled_by=? WHERE id=?",
+                             (ADMIN_ID, report_id))
+            await db.commit()
+            await callback.answer("Жалоба отклонена.")
+            await callback.message.answer(f"❌ Жалоба №{report_id} отклонена.",
+                                          reply_markup=admin_menu())
+        elif action == "reply":
+            await state.set_state(AdminReply.waiting)
+            await state.update_data(report_id=report_id, reporter_id=reporter)
+            await callback.answer()
+            await callback.message.answer(
+                f"✉️ Напиши одним сообщением полный ответ для автора жалобы №{report_id}.\n"
+                "Текст будет отправлен ему от имени MoonDate. Для отмены отправь /cancel."
+            )
+        elif action == "ban":
+            await db.execute("INSERT OR IGNORE INTO blocked(user_id) VALUES (?)", (reporter,))
+            await db.execute("UPDATE users SET active=0 WHERE user_id=?", (reporter,))
+            await db.execute("UPDATE reports SET status='blocked', handled_by=? WHERE id=?",
+                             (ADMIN_ID, report_id))
+            await db.commit()
+            try:
+                await bot.send_message(reporter, "⛔ Доступ к MoonDate ограничен модератором после рассмотрения жалобы.")
+            except Exception:
+                logging.info("Could not notify blocked user %s", reporter)
+            await callback.answer("Пользователь заблокирован.")
+            await callback.message.answer(f"⛔ Пользователь {reporter} заблокирован.",
+                                          reply_markup=admin_menu())
+        else:
+            await callback.answer("Неизвестное действие.", show_alert=True)
+
+
+@dp.message(AdminReply.waiting)
+async def send_admin_reply(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        await state.clear()
+        return
+    if (message.text or "").strip() == "/cancel":
+        await state.clear()
+        await message.answer("Отправка ответа отменена.", reply_markup=admin_menu())
+        return
+    answer_text = (message.text or "").strip()
+    if not answer_text or len(answer_text) > 3500:
+        await message.answer("Напиши текст до 3500 символов или /cancel.")
+        return
+    data = await state.get_data()
+    report_id = data.get("report_id")
+    reporter = data.get("reporter_id")
+    try:
+        await bot.send_message(
+            reporter,
+            "💬 Ответ модерации MoonDate на твою жалобу №"
+            f"{report_id}:\n\n{answer_text}"
+        )
+    except Exception:
+        await message.answer(
+            "⚠️ Не удалось отправить ответ пользователю. Возможно, он заблокировал бота "
+            "или ещё не открывал с ним личный чат. Жалоба оставлена без отметки об ответе."
+        )
+        await state.clear()
+        return
+    async with aiosqlite.connect(DB) as db:
+        await db.execute(
+            "UPDATE reports SET status='answered', handled_by=?, admin_reply=? WHERE id=?",
+            (ADMIN_ID, answer_text, report_id)
+        )
+        await db.commit()
+    await state.clear()
+    await message.answer(f"✅ Ответ на жалобу №{report_id} отправлен.", reply_markup=admin_menu())
 
 
 @dp.message(Command("ban"))
