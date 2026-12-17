@@ -1272,9 +1272,9 @@ async def self_block(message: Message):
 
 
 @dp.message(Command("testing"))
-async def testing_panel(message: Message, state: FSMContext):
+async def testing_panel(message: Message, state: FSMContext, user_id=None):
     await state.clear()
-    user_id = message.from_user.id
+    user_id = user_id or message.from_user.id
     async with aiosqlite.connect(DB) as db:
         await db.execute("INSERT OR IGNORE INTO testers(user_id) VALUES (?)", (user_id,))
         admins = await (await db.execute(
@@ -1309,7 +1309,7 @@ async def testing_panel(message: Message, state: FSMContext):
 @dp.callback_query(F.data == "testing:refresh")
 async def testing_refresh(callback: CallbackQuery, state: FSMContext):
     await callback.answer("Обновляю список.")
-    await testing_panel(callback.message, state)
+    await testing_panel(callback.message, state, user_id=callback.from_user.id)
 
 
 @dp.callback_query(F.data == "testing:bug")
@@ -1475,7 +1475,7 @@ async def send_admin_profiles_page(message, page=0):
 
 @dp.callback_query(F.data.startswith("admin:profiles:"))
 async def admin_profiles_page(callback: CallbackQuery):
-    if callback.from_user.id != ADMIN_ID:
+    if callback.from_user.id not in ADMIN_IDS:
         await callback.answer("⛔ Только для администратора.", show_alert=True)
         return
     raw_page = callback.data.rsplit(":", 1)[1]
@@ -1604,7 +1604,7 @@ async def admin_moderation_cancel(callback: CallbackQuery, state: FSMContext):
 
 @dp.message(AdminModeration.waiting_reason)
 async def admin_moderation_reason(message: Message, state: FSMContext):
-    if message.from_user.id != ADMIN_ID:
+    if message.from_user.id not in ADMIN_IDS:
         await state.clear()
         return
     reason = (message.text or "").strip()
