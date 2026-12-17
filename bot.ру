@@ -12,6 +12,7 @@ from aiogram.types import (
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.fsm.storage.base import StorageKey
 
 
 # Configuration
@@ -648,14 +649,14 @@ async def game_quiz(callback: CallbackQuery):
     await callback.answer()
     await callback.message.answer("🧠 " + q[0], reply_markup=kb(rows))
     # Store one active question per user in FSM storage.
-    await dp.storage.update_data(bot=bot, key=__import__("aiogram").fsm.storage.base.StorageKey(
+    await dp.storage.update_data(bot=bot, key=StorageKey(
         bot_id=bot.id, chat_id=callback.from_user.id, user_id=callback.from_user.id
     ), data={"quiz_answer": q[2]})
 
 
 @dp.callback_query(F.data.startswith("answer:"))
 async def game_answer(callback: CallbackQuery):
-    key = __import__("aiogram").fsm.storage.base.StorageKey(
+    key = StorageKey(
         bot_id=bot.id, chat_id=callback.from_user.id, user_id=callback.from_user.id
     )
     data = await dp.storage.get_data(bot=bot, key=key)
@@ -675,7 +676,7 @@ async def game_answer(callback: CallbackQuery):
 @dp.callback_query(F.data == "game:guess")
 async def game_guess(callback: CallbackQuery):
     number = random.randint(1, 5)
-    key = __import__("aiogram").fsm.storage.base.StorageKey(
+    key = StorageKey(
         bot_id=bot.id, chat_id=callback.from_user.id, user_id=callback.from_user.id
     )
     await dp.storage.update_data(bot=bot, key=key, data={"guess_number": number})
@@ -686,7 +687,7 @@ async def game_guess(callback: CallbackQuery):
 
 @dp.callback_query(F.data.startswith("guess:"))
 async def guess_answer(callback: CallbackQuery):
-    key = __import__("aiogram").fsm.storage.base.StorageKey(
+    key = StorageKey(
         bot_id=bot.id, chat_id=callback.from_user.id, user_id=callback.from_user.id
     )
     data = await dp.storage.get_data(bot=bot, key=key)
@@ -716,6 +717,10 @@ async def game_word(callback: CallbackQuery, state: FSMContext):
 
 @dp.message(WordGame.waiting)
 async def word_turn(message: Message, state: FSMContext):
+    if (message.text or "").strip() == "/menu":
+        await state.clear()
+        await message.answer("Главное меню MoonDate:", reply_markup=main_menu())
+        return
     word = (message.text or "").strip().lower().replace("ё", "е")
     if not word.isalpha() or len(word) < 2:
         await message.answer("Напиши одно слово русскими или латинскими буквами.")
