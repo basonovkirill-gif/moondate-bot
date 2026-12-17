@@ -12,7 +12,6 @@ from aiogram.types import (
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.fsm.storage.base import StorageKey
 
 
 # Configuration
@@ -636,7 +635,7 @@ async def games(callback: CallbackQuery):
 
 
 @dp.callback_query(F.data == "game:quiz")
-async def game_quiz(callback: CallbackQuery):
+async def game_quiz(callback: CallbackQuery, state: FSMContext):
     questions = [
         ("Как называется столица Финляндии?", ["Хельсинки", "Осло", "Стокгольм"], 0),
         ("Сколько будет 8 × 7?", ["54", "56", "64"], 1),
@@ -648,24 +647,19 @@ async def game_quiz(callback: CallbackQuery):
             for i, answer in enumerate(q[1])]
     await callback.answer()
     await callback.message.answer("🧠 " + q[0], reply_markup=kb(rows))
-    # Store one active question per user in FSM storage.
-    await dp.storage.update_data(bot=bot, key=StorageKey(
-        bot_id=bot.id, chat_id=callback.from_user.id, user_id=callback.from_user.id
-    ), data={"quiz_answer": q[2]})
+    # Store one active question in the user's FSM context.
+    await state.update_data(quiz_answer=q[2])
 
 
 @dp.callback_query(F.data.startswith("answer:"))
-async def game_answer(callback: CallbackQuery):
-    key = StorageKey(
-        bot_id=bot.id, chat_id=callback.from_user.id, user_id=callback.from_user.id
-    )
-    data = await dp.storage.get_data(bot=bot, key=key)
+async def game_answer(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
     try:
         chosen = int(callback.data.split(":", 1)[1])
     except ValueError:
         chosen = -1
     correct = data.get("quiz_answer")
-    await dp.storage.set_data(bot=bot, key=key, data={})
+    await state.update_data(quiz_answer=None)
     await callback.answer("Верно! 🎉" if chosen == correct else "Не совсем. Попробуй ещё!")
     await callback.message.answer("Хочешь сыграть ещё?", reply_markup=kb([
         [InlineKeyboardButton(text="🧠 Ещё вопрос", callback_data="game:quiz")],
@@ -674,29 +668,23 @@ async def game_answer(callback: CallbackQuery):
 
 
 @dp.callback_query(F.data == "game:guess")
-async def game_guess(callback: CallbackQuery):
+async def game_guess(callback: CallbackQuery, state: FSMContext):
     number = random.randint(1, 5)
-    key = StorageKey(
-        bot_id=bot.id, chat_id=callback.from_user.id, user_id=callback.from_user.id
-    )
-    await dp.storage.update_data(bot=bot, key=key, data={"guess_number": number})
+    await state.update_data(guess_number=number)
     await callback.answer()
     await callback.message.answer("🔢 Я загадал число от 1 до 5. Выбери:",
         reply_markup=kb([[InlineKeyboardButton(text=str(n), callback_data=f"guess:{n}") for n in range(1, 6)]]))
 
 
 @dp.callback_query(F.data.startswith("guess:"))
-async def guess_answer(callback: CallbackQuery):
-    key = StorageKey(
-        bot_id=bot.id, chat_id=callback.from_user.id, user_id=callback.from_user.id
-    )
-    data = await dp.storage.get_data(bot=bot, key=key)
+async def guess_answer(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
     try:
         chosen = int(callback.data.split(":", 1)[1])
     except ValueError:
         chosen = 0
     number = data.get("guess_number")
-    await dp.storage.set_data(bot=bot, key=key, data={})
+    await state.update_data(guess_number=None)
     if number is None:
         await callback.answer("Начни игру заново.", show_alert=True)
         return
