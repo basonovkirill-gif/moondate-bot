@@ -7,7 +7,8 @@ import aiosqlite
 from aiogram import Bot, Dispatcher, F, BaseMiddleware
 from aiogram.filters import CommandStart, Command
 from aiogram.types import (
-    Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
+    Message, CallbackQuery, PreCheckoutQuery, LabeledPrice,
+    InlineKeyboardMarkup, InlineKeyboardButton
 )
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.context import FSMContext
@@ -97,7 +98,8 @@ def main_menu():
         [
             InlineKeyboardButton(text="🛡️ Безопасность", callback_data="safety"),
             InlineKeyboardButton(text="🗑 Удалить анкету", callback_data="delete")
-        ]
+        ],
+        [InlineKeyboardButton(text="💎 Premium на 7 дней · 5 ⭐", callback_data="premium")]
     ])
 
 
@@ -167,7 +169,8 @@ async def init_db():
             "media_type": "TEXT DEFAULT ''",
             "media_file_id": "TEXT DEFAULT ''",
             "last_seen_at": "TEXT",
-            "reminder_sent_at": "TEXT"
+            "reminder_sent_at": "TEXT",
+            "premium_until": "TEXT"
         }
         for name, definition in migrations.items():
             if name not in columns:
@@ -202,6 +205,14 @@ async def init_db():
             )
         else:
             await db.execute("DELETE FROM testers")
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS star_payments (
+                telegram_payment_charge_id TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                amount INTEGER NOT NULL,
+                paid_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
         await db.execute("""
             CREATE TABLE IF NOT EXISTS likes (
                 from_id INTEGER NOT NULL,
@@ -355,6 +366,8 @@ class AccessMiddleware(BaseMiddleware):
                 return await handler(event, data)
             text = event.text or ""
             command = text.split(maxsplit=1)[0].split("@")[0] if text else ""
+            if event.successful_payment:
+                return await handler(event, data)
             if command in ("/start", "/myid", "/chatid"):
                 return await handler(event, data)
             if not await is_subscribed(event.from_user.id):
@@ -680,7 +693,7 @@ async def remove_profile_media(callback: CallbackQuery, state: FSMContext):
     await callback.message.answer("🗑 Медиа удалено из анкеты.", reply_markup=main_menu())
 
 
-def render_profile(user, own=False, is_tester=False):
+def render_profile(user, own=False, is_tester=False, premium_until=None):
     is_admin = user[0] in ADMIN_IDS
     lines = [
         "🌙  M O O N D A T E",
@@ -696,6 +709,8 @@ def render_profile(user, own=False, is_tester=False):
         "💫  ИНТЕРЕСЫ",
         user[2] or "Пока не выбраны"
     ]
+    if premium_until:
+        lines.extend(["", "💎 PREMIUM MOONDATE", f"⭐ Действует до: {premium_until} UTC"])
     if is_admin:
         lines.extend(["", "🌟 🛡️ АДМИНИСТРАТОР MOONDATE"])
     if is_tester:
@@ -716,7 +731,14 @@ async def send_profile_card(message, user, own=False, reply_markup=None):
         is_tester = await (await db.execute(
             "SELECT 1 FROM testers WHERE user_id=?", (user[0],)
         )).fetchone() is not None
-    caption = render_profile(user, own=own, is_tester=is_tester)
+    async with aiosqlite.connect(DB) as db:
+        premium_row = await (await db.execute(
+            "SELECT strftime('%d.%m.%Y %H:%M', premium_until) FROM users "
+            "WHERE user_id=? AND premium_until IS NOT NULL "
+            "AND datetime(premium_until) > CURRENT_TIMESTAMP", (user[0],)
+        )).fetchone()
+    premium_until = premium_row[0] if premium_row else None
+    caption = render_profile(user, own=own, is_tester=is_tester, premium_until=premium_until)
     media_type = user[11] if len(user) > 11 else ""
     media_file_id = user[12] if len(user) > 12 else ""
     if media_type == "photo" and media_file_id:
@@ -725,6 +747,128 @@ async def send_profile_card(message, user, own=False, reply_markup=None):
         await message.answer_video(media_file_id, caption=caption, reply_markup=reply_markup)
     else:
         await message.answer(caption, reply_markup=reply_markup)
+
+
+
+
+PREMIUM_PRICE_STARS = 5
+PREMIUM_DAYS = 7
+
+
+async def active_premium_until(user_id):
+    async with aiosqlite.connect(DB) as db:
+        row = await (await db.execute(
+            "SELECT premium_until FROM users WHERE user_id=? "
+            "AND premium_until IS NOT NULL AND datetime(premium_until) > CURRENT_TIMESTAMP",
+            (user_id,)
+        )).fetchone()
+    return row[0] if row else None
+
+
+@dp.callback_query(F.data == "premium")
+async def premium_info(callback: CallbackQuery):
+    until = await active_premium_until(callback.from_user.id)
+    await callback.answer()
+    text = (
+        "💎 PREMIUM MOONDATE\\n"
+        "━━━━━━━━━━━━━━━━━━\\n"
+        "Премиум-отметка в твоей анкете на 7 дней.\\n"
+        "Стоимость: 5 Telegram Stars ⭐\\n\\n"
+        "После успешной оплаты статус появится в анкете. "
+        "Если Premium уже активен, новые 7 дней добавятся к текущему сроку."
+    )
+    if until:
+        text += f"\\n\\nТвой Premium действует до: {until} UTC."
+    await callback.message.answer(
+        text,
+        reply_markup=kb([
+            [InlineKeyboardButton(text="⭐ Купить / продлить за 5 Stars", callback_data="premium:buy")],
+            [InlineKeyboardButton(text="👤 Моя анкета", callback_data="profile")],
+            [InlineKeyboardButton(text="🏠 Главное меню", callback_data="home")]
+        ])
+    )
+
+
+@dp.callback_query(F.data == "premium:buy")
+async def premium_buy(callback: CallbackQuery):
+    user = await get_user(callback.from_user.id)
+    if not user or not user[3]:
+        await callback.answer("Сначала создай анкету MoonDate через /start.", show_alert=True)
+        return
+    await callback.answer()
+    await bot.send_invoice(
+        chat_id=callback.from_user.id,
+        title="MoonDate Premium — 7 дней",
+        description="Премиум-отметка в анкете MoonDate на 7 дней.",
+        payload=f"moond-premium7:{callback.from_user.id}",
+        provider_token="",
+        currency="XTR",
+        prices=[LabeledPrice(label="Premium на 7 дней", amount=PREMIUM_PRICE_STARS)]
+    )
+
+
+@dp.pre_checkout_query()
+async def premium_pre_checkout(pre_checkout_query: PreCheckoutQuery):
+    expected_payload = f"moond-premium7:{pre_checkout_query.from_user.id}"
+    if (
+        pre_checkout_query.invoice_payload != expected_payload
+        or pre_checkout_query.currency != "XTR"
+        or pre_checkout_query.total_amount != PREMIUM_PRICE_STARS
+    ):
+        await pre_checkout_query.answer(
+            ok=False,
+            error_message="Не удалось проверить платёж. Открой покупку Premium заново."
+        )
+        return
+    await pre_checkout_query.answer(ok=True)
+
+
+@dp.message(F.successful_payment)
+async def premium_successful_payment(message: Message):
+    payment = message.successful_payment
+    expected_payload = f"moond-premium7:{message.from_user.id}"
+    if (
+        payment.invoice_payload != expected_payload
+        or payment.currency != "XTR"
+        or payment.total_amount != PREMIUM_PRICE_STARS
+    ):
+        logging.error("Unexpected successful payment payload from user %s", message.from_user.id)
+        await message.answer("⚠️ Платёж получен, но данные покупки не совпали. Напиши администрации.")
+        return
+
+    async with aiosqlite.connect(DB) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        cur = await db.execute(
+            "INSERT OR IGNORE INTO star_payments "
+            "(telegram_payment_charge_id, user_id, amount) VALUES (?, ?, ?)",
+            (payment.telegram_payment_charge_id, message.from_user.id, payment.total_amount)
+        )
+        if cur.rowcount == 1:
+            await db.execute(
+                "UPDATE users SET premium_until = CASE "
+                "WHEN premium_until IS NOT NULL AND datetime(premium_until) > CURRENT_TIMESTAMP "
+                "THEN datetime(premium_until, '+7 days') "
+                "ELSE datetime('now', '+7 days') END "
+                "WHERE user_id=?",
+                (message.from_user.id,)
+            )
+        await db.commit()
+
+    if cur.rowcount == 1:
+        until = await active_premium_until(message.from_user.id)
+        await message.answer(
+            "💎 ОПЛАТА УСПЕШНА!\\n"
+            "━━━━━━━━━━━━━━━━━━\\n"
+            "Premium активирован на 7 дней и уже отображается в твоей анкете.\\n"
+            f"Действует до: {until} UTC.\\n\\n"
+            "Спасибо, что поддерживаешь MoonDate!",
+            reply_markup=main_menu()
+        )
+    else:
+        await message.answer(
+            "⭐ Этот платёж уже был обработан. Premium повторно не начислялся.",
+            reply_markup=main_menu()
+        )
 
 
 @dp.callback_query(F.data == "profile")
@@ -1127,6 +1271,7 @@ async def games(callback: CallbackQuery):
             [InlineKeyboardButton(text="🧠 Викторина", callback_data="game:quiz")],
             [InlineKeyboardButton(text="🔢 Угадай число", callback_data="game:guess")],
             [InlineKeyboardButton(text="🔤 Последняя буква", callback_data="game:word")],
+            [InlineKeyboardButton(text="💎 Premium на 7 дней · 5 ⭐", callback_data="premium")],
             [InlineKeyboardButton(text="🏠 Меню", callback_data="home")]
         ])
     )
