@@ -40,6 +40,7 @@ class Registration(StatesGroup):
     city = State()
     about = State()
     interests = State()
+    media = State()
 
 
 class WordGame(StatesGroup):
@@ -61,6 +62,7 @@ def main_menu():
         [InlineKeyboardButton(text="💞 Взаимные симпатии", callback_data="matches")],
         [InlineKeyboardButton(text="🎮 Мини-игры", callback_data="games")],
         [InlineKeyboardButton(text="✏️ Редактировать анкету", callback_data="edit")],
+        [InlineKeyboardButton(text="🖼️ Фото/видео анкеты", callback_data="edit_media")],
         [InlineKeyboardButton(text="🛡️ Безопасность", callback_data="safety")],
         [InlineKeyboardButton(text="🗑 Удалить анкету", callback_data="delete")]
     ])
@@ -126,7 +128,9 @@ async def init_db():
             "city": "TEXT DEFAULT ''",
             "about": "TEXT DEFAULT ''",
             "username": "TEXT DEFAULT ''",
-            "active": "INTEGER DEFAULT 1"
+            "active": "INTEGER DEFAULT 1",
+            "media_type": "TEXT DEFAULT ''",
+            "media_file_id": "TEXT DEFAULT ''"
         }
         for name, definition in migrations.items():
             if name not in columns:
@@ -185,7 +189,8 @@ async def get_user(user_id):
     async with aiosqlite.connect(DB) as db:
         cur = await db.execute("""
             SELECT user_id, nickname, interests, age_confirmed, age, gender,
-                   preference, city, about, username, active
+                   preference, city, about, username, active,
+                   media_type, media_file_id
             FROM users WHERE user_id=?
         """, (user_id,))
         return await cur.fetchone()
@@ -454,29 +459,99 @@ async def finish_registration(callback: CallbackQuery, state: FSMContext):
     if any(key not in data for key in required):
         await callback.answer("Сначала заполни анкету заново через /start.", show_alert=True)
         return
+    await state.set_state(Registration.media)
+    await state.update_data(media_only=False)
+    await callback.answer()
+    await callback.message.answer(
+        "🖼️ Теперь можешь добавить одно фото или короткое видео (до 30 секунд). "
+        "Это необязательно — отправь /skip, чтобы продолжить без медиа.\n\n"
+        "Не загружай интимные материалы, документы, адреса, школьные данные или чужие фото без разрешения."
+    )
+
+
+async def save_profile_data(user_id, data, media_type=None, media_file_id=None):
     async with aiosqlite.connect(DB) as db:
         await db.execute("""
             INSERT INTO users
                 (user_id, nickname, interests, age_confirmed, age, gender,
-                 preference, city, about, username, active)
-            VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, 1)
+                 preference, city, about, username, active, media_type, media_file_id)
+            VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, 1, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET
                 nickname=excluded.nickname, interests=excluded.interests,
                 age=excluded.age, gender=excluded.gender,
                 preference=excluded.preference, city=excluded.city,
                 about=excluded.about, username=excluded.username, active=1,
-                age_confirmed=1
+                age_confirmed=1,
+                media_type=COALESCE(NULLIF(excluded.media_type, ''), users.media_type),
+                media_file_id=COALESCE(NULLIF(excluded.media_file_id, ''), users.media_file_id)
         """, (
-            callback.from_user.id, data["nickname"],
-            ", ".join(data.get("interests", [])), data["age"],
-            data["gender"], data["preference"], data.get("city", ""),
-            data.get("about", ""), callback.from_user.username or ""
+            user_id, data["nickname"], ", ".join(data.get("interests", [])),
+            data["age"], data["gender"], data["preference"],
+            data.get("city", ""), data.get("about", ""),
+            data.get("username", ""), media_type or "", media_file_id or ""
         ))
-        await db.execute("DELETE FROM skipped WHERE from_id=?", (callback.from_user.id,))
+        await db.execute("DELETE FROM skipped WHERE from_id=?", (user_id,))
         await db.commit()
+
+
+async def complete_registration(message: Message, state: FSMContext, media_type=None, media_file_id=None):
+    data = await state.get_data()
+    if data.get("media_only"):
+        async with aiosqlite.connect(DB) as db:
+            await db.execute("UPDATE users SET media_type=?, media_file_id=? WHERE user_id=?",
+                             (media_type or "", media_file_id or "", message.from_user.id))
+            await db.commit()
+        await state.clear()
+        await message.answer("✅ Медиа анкеты обновлено.", reply_markup=main_menu())
+        return
+    data["username"] = message.from_user.username or ""
+    await save_profile_data(message.from_user.id, data, media_type, media_file_id)
     await state.clear()
-    await callback.answer("Анкета сохранена 💙")
-    await callback.message.answer("Анкета готова! Теперь можешь смотреть другие анкеты.", reply_markup=main_menu())
+    await message.answer("✅ Анкета MoonDate 5.1 сохранена!", reply_markup=main_menu())
+
+
+@dp.message(Registration.media, F.photo)
+async def registration_photo(message: Message, state: FSMContext):
+    photo = message.photo[-1]
+    await complete_registration(message, state, "photo", photo.file_id)
+
+
+@dp.message(Registration.media, F.video)
+async def registration_video(message: Message, state: FSMContext):
+    video = message.video
+    if video.duration > 30 or (video.file_size and video.file_size > 20 * 1024 * 1024):
+        await message.answer("Видео должно быть не длиннее 30 секунд и не больше 20 МБ.")
+        return
+    await complete_registration(message, state, "video", video.file_id)
+
+
+@dp.callback_query(F.data == "edit_media")
+async def edit_media(callback: CallbackQuery, state: FSMContext):
+    user = await get_user(callback.from_user.id)
+    await callback.answer()
+    if not user or not user[3]:
+        await callback.message.answer("Сначала создай анкету через /start.")
+        return
+    await state.clear()
+    await state.set_state(Registration.media)
+    await state.update_data(media_only=True)
+    await callback.message.answer(
+        "Отправь новое фото или видео до 30 секунд.\n"
+        "Чтобы оставить текущее медиа без изменений, отправь /skip.\n"
+        "Чтобы удалить медиа, нажми кнопку ниже.",
+        reply_markup=kb([[InlineKeyboardButton(text="🗑 Удалить медиа", callback_data="media_remove")]])
+    )
+
+
+@dp.callback_query(F.data == "media_remove")
+async def remove_profile_media(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    async with aiosqlite.connect(DB) as db:
+        await db.execute("UPDATE users SET media_type='', media_file_id='' WHERE user_id=?",
+                         (callback.from_user.id,))
+        await db.commit()
+    await callback.answer("Медиа удалено")
+    await callback.message.answer("🗑 Медиа удалено из анкеты.", reply_markup=main_menu())
 
 
 def render_profile(user, own=False):
