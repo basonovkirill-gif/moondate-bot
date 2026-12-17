@@ -1375,11 +1375,9 @@ async def deliver_tester_message(message: Message, state: FSMContext, is_bug=Fal
             await bot.send_message(
                 admin_id,
                 f"{header}\n\nОт: {sender.full_name} (ID {sender.id})\n"
-                f"Username: @{sender.username}" if sender.username else
-                f"{header}\n\nОт: {sender.full_name} (ID {sender.id})\n"
-                f"Username: не указан"
+                f"Username: @{sender.username if sender.username else 'не указан'}"
+                f"\n\nСообщение:\n{body}"
             )
-            await bot.send_message(admin_id, body)
             delivered += 1
         except Exception:
             logging.exception("Tester message delivery failed to admin %s", admin_id)
@@ -1491,7 +1489,7 @@ async def admin_profiles_page(callback: CallbackQuery):
 
 @dp.callback_query(F.data.startswith("admin:profile:"))
 async def admin_profile_view(callback: CallbackQuery):
-    if callback.from_user.id != ADMIN_ID:
+    if callback.from_user.id not in ADMIN_IDS:
         await callback.answer("⛔ Только для администратора.", show_alert=True)
         return
     raw_id = callback.data.rsplit(":", 1)[1]
@@ -1539,7 +1537,7 @@ async def admin_moderation_start(callback: CallbackQuery, state: FSMContext):
         await callback.answer("Некорректное действие.", show_alert=True)
         return
     action, target_id = parts[1], int(parts[2])
-    if target_id == ADMIN_ID:
+    if target_id in ADMIN_IDS:
         await callback.answer("Нельзя применять модерацию к администратору.", show_alert=True)
         return
     user = await get_user(target_id)
@@ -1744,7 +1742,7 @@ async def admin_broadcast_start(callback: CallbackQuery, state: FSMContext):
 
 @dp.message(AdminBroadcast.waiting_text)
 async def admin_broadcast_preview(message: Message, state: FSMContext):
-    if message.from_user.id != ADMIN_ID:
+    if message.from_user.id not in ADMIN_IDS:
         await state.clear()
         return
     if (message.text or "").strip() == "/cancel":
