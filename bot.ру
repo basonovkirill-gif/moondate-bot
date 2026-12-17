@@ -18,6 +18,7 @@ from aiogram.fsm.storage.memory import MemoryStorage
 TOKEN = os.environ["BOT_TOKEN"]
 ADMIN_ID = 2033716612
 ADMIN_IDS = {ADMIN_ID}
+TESTER_IDS = {1752371772}
 for _admin_id in os.getenv("ADMIN_IDS", "").split(","):
     if _admin_id.strip().isdigit():
         ADMIN_IDS.add(int(_admin_id.strip()))
@@ -187,6 +188,10 @@ async def init_db():
                 last_seen_at TEXT DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        await db.executemany(
+            "INSERT OR IGNORE INTO testers(user_id) VALUES (?)",
+            [(tester_id,) for tester_id in TESTER_IDS]
+        )
         await db.execute("""
             CREATE TABLE IF NOT EXISTS likes (
                 from_id INTEGER NOT NULL,
