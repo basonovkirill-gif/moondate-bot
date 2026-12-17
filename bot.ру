@@ -321,7 +321,7 @@ class AccessMiddleware(BaseMiddleware):
                 return await handler(event, data)
             text = event.text or ""
             command = text.split(maxsplit=1)[0].split("@")[0] if text else ""
-            if command in ("/start", "/myid", "/chatid", "/testing"):
+            if command in ("/start", "/myid", "/chatid"):
                 return await handler(event, data)
             if not await is_subscribed(event.from_user.id):
                 await subscription_prompt(event)
