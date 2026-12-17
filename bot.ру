@@ -5,7 +5,7 @@ import logging
 import aiosqlite
 
 from aiogram import Bot, Dispatcher, F, BaseMiddleware
-from aiogram.filters import CommandStart, Command
+from aiogram.filters import CommandStart, Command, StateFilter
 from aiogram.types import (
     Message, CallbackQuery, PreCheckoutQuery, LabeledPrice,
     InlineKeyboardMarkup, InlineKeyboardButton
@@ -1472,7 +1472,7 @@ async def end_chat_command(message: Message):
     await message.answer("Чат завершён.", reply_markup=main_menu())
 
 
-@dp.message(F.text & ~F.text.startswith("/"))
+@dp.message(F.text & ~F.text.startswith("/"), StateFilter(None))
 async def route_match_chat_message(message: Message):
     if message.chat.type != "private" or not message.from_user:
         return
