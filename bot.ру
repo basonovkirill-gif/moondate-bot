@@ -708,8 +708,8 @@ async def next_profile(user_id):
               AND u.age_confirmed=1 AND u.active=1
               AND u.city IS NOT NULL AND TRIM(u.city) != ''
               AND LOWER(TRIM(u.city)) = LOWER(TRIM(?))
-              AND NOT EXISTS (SELECT 1 FROM blocked b WHERE b.user_id=u.user_id "
-              "AND (b.expires_at IS NULL OR datetime(b.expires_at) > CURRENT_TIMESTAMP))
+              AND NOT EXISTS (SELECT 1 FROM blocked b WHERE b.user_id=u.user_id
+                    AND (b.expires_at IS NULL OR datetime(b.expires_at) > CURRENT_TIMESTAMP))
               AND NOT EXISTS (SELECT 1 FROM likes l WHERE l.from_id=? AND l.to_id=u.user_id)
               AND NOT EXISTS (SELECT 1 FROM skipped s WHERE s.from_id=? AND s.to_id=u.user_id)
               AND NOT EXISTS (SELECT 1 FROM matches m
@@ -903,7 +903,8 @@ async def inactive_user_reminder_loop():
                       AND u.last_seen_at IS NOT NULL
                       AND datetime(u.last_seen_at) <= datetime('now', '-2 days')
                       AND u.reminder_sent_at IS NULL
-                      AND NOT EXISTS (SELECT 1 FROM blocked b WHERE b.user_id=u.user_id)
+                      AND NOT EXISTS (SELECT 1 FROM blocked b WHERE b.user_id=u.user_id
+                            AND (b.expires_at IS NULL OR datetime(b.expires_at) > CURRENT_TIMESTAMP))
                 """)).fetchall()
                 for (user_id,) in rows:
                     # Claim the reminder before sending to prevent duplicate sends.
@@ -1248,7 +1249,8 @@ async def send_admin_profiles_page(message, page=0):
         )).fetchone())[0]
         rows = await (await db.execute("""
             SELECT u.user_id, u.nickname, u.age, u.gender, u.city, u.active,
-                   EXISTS(SELECT 1 FROM blocked b WHERE b.user_id=u.user_id)
+                   EXISTS(SELECT 1 FROM blocked b WHERE b.user_id=u.user_id
+                   AND (b.expires_at IS NULL OR datetime(b.expires_at) > CURRENT_TIMESTAMP))
             FROM users u
             WHERE u.age_confirmed=1
             ORDER BY u.active DESC, u.nickname COLLATE NOCASE
@@ -1317,7 +1319,9 @@ async def admin_profile_view(callback: CallbackQuery):
         return
     async with aiosqlite.connect(DB) as db:
         blocked = await (await db.execute(
-            "SELECT 1 FROM blocked WHERE user_id=?", (target_id,)
+            "SELECT 1 FROM blocked WHERE user_id=? "
+            "AND (expires_at IS NULL OR datetime(expires_at) > CURRENT_TIMESTAMP)",
+            (target_id,)
         )).fetchone()
     status = "⛔ Заблокирована" if blocked else ("🟢 Активна" if user[10] else "⚪ Отключена")
     username = f"@{user[9]}" if user[9] else "не указан"
@@ -1568,7 +1572,8 @@ async def admin_broadcast_preview(message: Message, state: FSMContext):
     async with aiosqlite.connect(DB) as db:
         total = (await (await db.execute(
             "SELECT COUNT(*) FROM users u WHERE u.active=1 "
-            "AND NOT EXISTS (SELECT 1 FROM blocked b WHERE b.user_id=u.user_id)"
+            "AND NOT EXISTS (SELECT 1 FROM blocked b WHERE b.user_id=u.user_id "
+            "AND (b.expires_at IS NULL OR datetime(b.expires_at) > CURRENT_TIMESTAMP))"
         )).fetchone())[0]
     await state.update_data(broadcast_text=announcement, broadcast_total=total)
     await state.set_state(AdminBroadcast.confirming)
