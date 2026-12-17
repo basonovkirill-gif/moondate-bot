@@ -770,15 +770,15 @@ async def premium_info(callback: CallbackQuery):
     until = await active_premium_until(callback.from_user.id)
     await callback.answer()
     text = (
-        "💎 PREMIUM MOONDATE\\n"
-        "━━━━━━━━━━━━━━━━━━\\n"
-        "Премиум-отметка в твоей анкете на 7 дней.\\n"
-        "Стоимость: 5 Telegram Stars ⭐\\n\\n"
+        "💎 PREMIUM MOONDATE\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "Премиум-отметка в твоей анкете на 7 дней.\n"
+        "Стоимость: 5 Telegram Stars ⭐\n\n"
         "После успешной оплаты статус появится в анкете. "
         "Если Premium уже активен, новые 7 дней добавятся к текущему сроку."
     )
     if until:
-        text += f"\\n\\nТвой Premium действует до: {until} UTC."
+        text += f"\n\nТвой Premium действует до: {until} UTC."
     await callback.message.answer(
         text,
         reply_markup=kb([
@@ -847,8 +847,8 @@ async def premium_successful_payment(message: Message):
             await db.execute(
                 "UPDATE users SET premium_until = CASE "
                 "WHEN premium_until IS NOT NULL AND datetime(premium_until) > CURRENT_TIMESTAMP "
-                "THEN datetime(premium_until, '+7 days') "
-                "ELSE datetime('now', '+7 days') END "
+                f"THEN datetime(premium_until, '+{PREMIUM_DAYS} days') "
+                f"ELSE datetime('now', '+{PREMIUM_DAYS} days') END "
                 "WHERE user_id=?",
                 (message.from_user.id,)
             )
@@ -857,10 +857,10 @@ async def premium_successful_payment(message: Message):
     if cur.rowcount == 1:
         until = await active_premium_until(message.from_user.id)
         await message.answer(
-            "💎 ОПЛАТА УСПЕШНА!\\n"
-            "━━━━━━━━━━━━━━━━━━\\n"
-            "Premium активирован на 7 дней и уже отображается в твоей анкете.\\n"
-            f"Действует до: {until} UTC.\\n\\n"
+            "💎 ОПЛАТА УСПЕШНА!\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "Premium активирован на 7 дней и уже отображается в твоей анкете.\n"
+            f"Действует до: {until} UTC.\n\n"
             "Спасибо, что поддерживаешь MoonDate!",
             reply_markup=main_menu()
         )
