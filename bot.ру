@@ -181,7 +181,8 @@ async def init_db():
             "daily_answer": "TEXT DEFAULT ''",
             "profile_theme": "TEXT DEFAULT 'moon'",
             "profile_visible": "INTEGER DEFAULT 1",
-            "notifications_enabled": "INTEGER DEFAULT 1"
+            "notifications_enabled": "INTEGER DEFAULT 1",
+            "interest_filter": "TEXT DEFAULT ''"
         }
         for name, definition in migrations.items():
             if name not in columns:
@@ -2592,6 +2593,38 @@ async def achievements_page(callback: CallbackQuery):
     body = "\n".join("• " + labels.get(code, code) + " — " + when for code, when in rows)
     await callback.answer()
     await callback.message.answer("🏆 ДОСТИЖЕНИЯ\n\n" + (body or "Пока нет достижений."), reply_markup=main_menu())
+
+
+@dp.callback_query(F.data == "feature:filter")
+async def feature_filter(callback: CallbackQuery):
+    async with aiosqlite.connect(DB) as db:
+        row = await (await db.execute("SELECT interest_filter FROM users WHERE user_id=?", (callback.from_user.id,))).fetchone()
+    current = row[0] if row else ""
+    buttons = [[InlineKeyboardButton(text=("✅ " if current == interest else "") + interest,
+                                     callback_data="filter:set:" + interest)] for interest in INTERESTS]
+    buttons.append([InlineKeyboardButton(text="Без фильтра", callback_data="filter:clear")])
+    await callback.answer()
+    await callback.message.answer("🔎 Показывать анкеты с интересом:", reply_markup=kb(buttons))
+
+
+@dp.callback_query(F.data.startswith("filter:set:"))
+async def filter_set(callback: CallbackQuery):
+    value = callback.data.split(":", 2)[2]
+    if value not in INTERESTS:
+        await callback.answer("Некорректный интерес.", show_alert=True)
+        return
+    async with aiosqlite.connect(DB) as db:
+        await db.execute("UPDATE users SET interest_filter=? WHERE user_id=?", (value, callback.from_user.id))
+        await db.commit()
+    await callback.answer("Фильтр сохранён.")
+
+
+@dp.callback_query(F.data == "filter:clear")
+async def filter_clear(callback: CallbackQuery):
+    async with aiosqlite.connect(DB) as db:
+        await db.execute("UPDATE users SET interest_filter='' WHERE user_id=?", (callback.from_user.id,))
+        await db.commit()
+    await callback.answer("Фильтр отключён.")
 
 
 @dp.callback_query(F.data == "feature:theme")
