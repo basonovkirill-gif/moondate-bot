@@ -4,7 +4,7 @@ import asyncio
 import random
 import aiosqlite
 
-from aiogram import Bot, Dispatcher, F
+from aiogram import Bot, Dispatcher, F, BaseMiddleware
 from aiogram.filters import CommandStart, Command
 from aiogram.types import (
     Message, CallbackQuery,
@@ -18,6 +18,8 @@ from aiogram.fsm.storage.memory import MemoryStorage
 TOKEN = os.environ["BOT_TOKEN"]
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 DB = "moondate.db"
+SUBSCRIPTION_CHAT_ID = -1005996215141
+SUBSCRIPTION_URL = "https://t.me/+LMx6b1E5oEVkZjVi"
 
 bot = Bot(TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
@@ -62,6 +64,66 @@ def menu():
         [InlineKeyboardButton(text="🛡️ Безопасность", callback_data="safety")],
         [InlineKeyboardButton(text="🗑️ Удалить профиль", callback_data="delete")]
     ])
+
+
+def subscription_menu():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text="🌙 Вступить в Moon Date Chat",
+            url=SUBSCRIPTION_URL
+        )],
+        [InlineKeyboardButton(
+            text="🔄 Проверить подписку",
+            callback_data="check_subscription"
+        )]
+    ])
+
+
+async def is_subscribed(user_id):
+    try:
+        member = await bot.get_chat_member(SUBSCRIPTION_CHAT_ID, user_id)
+        if member.status in ("creator", "administrator", "member"):
+            return True
+        if member.status == "restricted":
+            return bool(getattr(member, "is_member", False))
+        return False
+    except Exception as error:
+        print(f"Ошибка проверки подписки: {error}")
+        return False
+
+
+async def subscription_required(message):
+    await message.answer(
+        "🌙 Для продолжения вступи в наше сообщество Moon Date Chat.\n\n"
+        "После вступления нажми «Проверить подписку».",
+        reply_markup=subscription_menu()
+    )
+
+
+class SubscriptionMiddleware(BaseMiddleware):
+    async def __call__(self, handler, event, data):
+        if isinstance(event, Message):
+            if event.chat.type != "private":
+                return await handler(event, data)
+            command = (event.text or "").split(maxsplit=1)[0].split("@")[0] if event.text else ""
+            if command in ("/start", "/menu", "/report", "/block"):
+                return await handler(event, data)
+            if not await is_subscribed(event.from_user.id):
+                await subscription_required(event)
+                return
+        elif isinstance(event, CallbackQuery):
+            if event.data == "check_subscription":
+                return await handler(event, data)
+            if not await is_subscribed(event.from_user.id):
+                if event.message:
+                    await subscription_required(event.message)
+                await event.answer("Сначала вступи в Moon Date Chat.", show_alert=True)
+                return
+        return await handler(event, data)
+
+
+dp.message.outer_middleware(SubscriptionMiddleware())
+dp.callback_query.outer_middleware(SubscriptionMiddleware())
 
 
 def choices(items, prefix):
@@ -190,6 +252,10 @@ async def start(message: Message, state: FSMContext):
         await message.answer("⛔ Твой аккаунт заблокирован.")
         return
 
+    if not await is_subscribed(message.from_user.id):
+        await subscription_required(message)
+        return
+
     user = await get_user(message.from_user.id)
 
     if user and user[2]:
@@ -207,6 +273,34 @@ async def start(message: Message, state: FSMContext):
     )
 
     await begin_profile(message, state)
+
+
+@dp.callback_query(F.data == "check_subscription")
+async def check_subscription(callback: CallbackQuery, state: FSMContext):
+    if not await is_subscribed(callback.from_user.id):
+        await callback.answer(
+            "Подписка пока не найдена. Вступи в группу и попробуй снова.",
+            show_alert=True
+        )
+        return
+
+    await callback.answer("Подписка подтверждена! 💙")
+
+    if await is_blocked(callback.from_user.id):
+        await callback.message.answer("⛔ Твой аккаунт заблокирован.")
+        return
+
+    user = await get_user(callback.from_user.id)
+    if user and user[2]:
+        await callback.message.answer(
+            "🌙 С возвращением в MoonDate 3.0!",
+            reply_markup=menu()
+        )
+    else:
+        await callback.message.answer(
+            "💙 Подписка подтверждена! Добро пожаловать в MoonDate."
+        )
+        await begin_profile(callback.message, state)
 
 
 @dp.message(Registration.age)
@@ -726,6 +820,10 @@ async def set_room(message: Message):
 async def show_menu(message: Message):
     if await is_blocked(message.from_user.id):
         await message.answer("⛔ Аккаунт заблокирован.")
+        return
+
+    if not await is_subscribed(message.from_user.id):
+        await subscription_required(message)
         return
 
     await message.answer("🌙 Главное меню MoonDate", reply_markup=menu())
