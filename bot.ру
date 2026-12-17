@@ -22,6 +22,7 @@ SUBSCRIPTION_CHAT_ID = -1005996215141
 SUBSCRIPTION_URL = "https://t.me/+LMx6b1E5oEVkZjVi"
 MIN_AGE = 13
 MAX_AGE = 120
+VERSION = "5.1 TEST"
 
 logging.basicConfig(level=logging.INFO)
 bot = Bot(TOKEN)
@@ -309,6 +310,11 @@ async def my_id(message: Message):
 @dp.message(Command("chatid"))
 async def chat_id(message: Message):
     await message.answer(f"🆔 ID этого чата: {message.chat.id}")
+
+
+@dp.message(Command("version"))
+async def version_command(message: Message):
+    await message.answer(f"🌙 MoonDate {VERSION}\nТестовая ветка с необязательным фото/видео в анкете.")
 
 
 @dp.message(CommandStart())
@@ -1204,7 +1210,7 @@ async def unknown(message: Message):
 
 async def main():
     await init_db()
-    logging.info("MoonDate rebuild started")
+    logging.info("MoonDate %s started", VERSION)
     await dp.start_polling(bot)
 
 
