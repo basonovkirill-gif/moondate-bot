@@ -17,6 +17,10 @@ from aiogram.fsm.storage.memory import MemoryStorage
 # Configuration
 TOKEN = os.environ["BOT_TOKEN"]
 ADMIN_ID = 2033716612
+ADMIN_IDS = {ADMIN_ID}
+for _admin_id in os.getenv("ADMIN_IDS", "").split(","):
+    if _admin_id.strip().isdigit():
+        ADMIN_IDS.add(int(_admin_id.strip()))
 DB = "moondate.db"
 SUBSCRIPTION_CHAT_ID = -1005996215141
 SUBSCRIPTION_URL = "https://t.me/+LMx6b1E5oEVkZjVi"
@@ -49,6 +53,14 @@ class WordGame(StatesGroup):
 
 
 class AdminReply(StatesGroup):
+    waiting = State()
+
+
+class TesterFeedback(StatesGroup):
+    waiting = State()
+
+
+class TesterContact(StatesGroup):
     waiting = State()
 
 
@@ -164,6 +176,18 @@ async def init_db():
         )
 
         await db.execute("""
+            CREATE TABLE IF NOT EXISTS testers (
+                user_id INTEGER PRIMARY KEY,
+                joined_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS admin_presence (
+                user_id INTEGER PRIMARY KEY,
+                last_seen_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        await db.execute("""
             CREATE TABLE IF NOT EXISTS likes (
                 from_id INTEGER NOT NULL,
                 to_id INTEGER NOT NULL,
@@ -278,6 +302,12 @@ class AccessMiddleware(BaseMiddleware):
         if activity_user:
             try:
                 async with aiosqlite.connect(DB) as db:
+                    if activity_user in ADMIN_IDS:
+                        await db.execute(
+                            "INSERT INTO admin_presence(user_id,last_seen_at) VALUES (?,CURRENT_TIMESTAMP) "
+                            "ON CONFLICT(user_id) DO UPDATE SET last_seen_at=CURRENT_TIMESTAMP",
+                            (activity_user,)
+                        )
                     await db.execute(
                         "UPDATE users SET last_seen_at=CURRENT_TIMESTAMP, reminder_sent_at=NULL WHERE user_id=?",
                         (activity_user,)
@@ -291,7 +321,7 @@ class AccessMiddleware(BaseMiddleware):
                 return await handler(event, data)
             text = event.text or ""
             command = text.split(maxsplit=1)[0].split("@")[0] if text else ""
-            if command in ("/start", "/myid", "/chatid"):
+            if command in ("/start", "/myid", "/chatid", "/testing"):
                 return await handler(event, data)
             if not await is_subscribed(event.from_user.id):
                 await subscription_prompt(event)
@@ -334,7 +364,7 @@ dp.callback_query.outer_middleware(DeletePreviousBotMessageMiddleware())
 
 async def admin_only(message):
     actual_id = message.from_user.id if message.from_user else 0
-    if actual_id != ADMIN_ID:
+    if actual_id not in ADMIN_IDS:
         await message.answer(
             f"⛔ Команда доступна только администратору.\n"
             f"ID, который видит бот: {actual_id}"
@@ -616,8 +646,8 @@ async def remove_profile_media(callback: CallbackQuery, state: FSMContext):
     await callback.message.answer("🗑 Медиа удалено из анкеты.", reply_markup=main_menu())
 
 
-def render_profile(user, own=False):
-    is_admin = user[0] == ADMIN_ID
+def render_profile(user, own=False, is_tester=False):
+    is_admin = user[0] in ADMIN_IDS
     lines = [
         "🌙  M O O N D A T E",
         "━━━━━━━━━━━━━━━━━━",
@@ -634,6 +664,8 @@ def render_profile(user, own=False):
     ]
     if is_admin:
         lines.extend(["", "🌟 🛡️ АДМИНИСТРАТОР MOONDATE"])
+    if is_tester:
+        lines.extend(["", "🧪 ТЕСТИРОВЩИК ПРОЕКТА MOONDATE"])
     if own:
         lines.extend([
             "",
@@ -646,7 +678,11 @@ def render_profile(user, own=False):
 
 
 async def send_profile_card(message, user, own=False, reply_markup=None):
-    caption = render_profile(user, own=own)
+    async with aiosqlite.connect(DB) as db:
+        is_tester = await (await db.execute(
+            "SELECT 1 FROM testers WHERE user_id=?", (user[0],)
+        )).fetchone() is not None
+    caption = render_profile(user, own=own, is_tester=is_tester)
     media_type = user[11] if len(user) > 11 else ""
     media_file_id = user[12] if len(user) > 12 else ""
     if media_type == "photo" and media_file_id:
@@ -1233,9 +1269,159 @@ async def self_block(message: Message):
     await message.answer("Твой доступ отключён. Для разблокировки обратись к модератору.")
 
 
+
+
+@dp.message(Command("testing"))
+async def testing_panel(message: Message, state: FSMContext):
+    await state.clear()
+    user_id = message.from_user.id
+    async with aiosqlite.connect(DB) as db:
+        await db.execute("INSERT OR IGNORE INTO testers(user_id) VALUES (?)", (user_id,))
+        admins = await (await db.execute(
+            "SELECT user_id FROM admin_presence WHERE user_id IN (%s) "
+            "AND datetime(last_seen_at) >= datetime('now','-5 minutes') ORDER BY user_id"
+            % ",".join("?" for _ in ADMIN_IDS),
+            tuple(ADMIN_IDS)
+        )).fetchall()
+        await db.commit()
+    rows = []
+    for (admin_id,) in admins:
+        rows.append([InlineKeyboardButton(
+            text=f"🟢 Администратор · {admin_id}",
+            callback_data=f"testing:contact:{admin_id}"
+        )])
+    rows.append([InlineKeyboardButton(text="🐞 Сообщить об ошибке", callback_data="testing:bug")])
+    rows.append([InlineKeyboardButton(text="🔄 Обновить список админов", callback_data="testing:refresh")])
+    online_text = (
+        f"Администраторы, активные в MoonDate за последние 5 минут: {len(admins)}."
+        if admins else
+        "Сейчас нет администраторов, недавно активных в MoonDate. Можешь отправить сообщение об ошибке — оно попадёт всем администраторам."
+    )
+    await message.answer(
+        "🧪 ПАНЕЛЬ ТЕСТИРОВЩИКА MOONDATE\n\n"
+        "Здесь можно связаться с администратором или сообщить о баге.\n"
+        "Статус «в сети» означает активность в боте за последние 5 минут, "
+        "а не точный статус Telegram.\n\n" + online_text,
+        reply_markup=kb(rows)
+    )
+
+
+@dp.callback_query(F.data == "testing:refresh")
+async def testing_refresh(callback: CallbackQuery, state: FSMContext):
+    await callback.answer("Обновляю список.")
+    await testing_panel(callback.message, state)
+
+
+@dp.callback_query(F.data == "testing:bug")
+async def testing_bug(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await state.set_state(TesterFeedback.waiting)
+    await callback.answer()
+    await callback.message.answer(
+        "🐞 Опиши ошибку: что нажал, что ожидал и что произошло. "
+        "Не отправляй пароли, коды входа или личные данные.\n"
+        "Для отмены отправь /cancel."
+    )
+
+
+@dp.callback_query(F.data.startswith("testing:contact:"))
+async def testing_contact(callback: CallbackQuery, state: FSMContext):
+    try:
+        admin_id = int(callback.data.rsplit(":", 1)[1])
+    except (ValueError, IndexError):
+        await callback.answer("Некорректный администратор.", show_alert=True)
+        return
+    if admin_id not in ADMIN_IDS:
+        await callback.answer("Администратор не найден.", show_alert=True)
+        return
+    async with aiosqlite.connect(DB) as db:
+        active = await (await db.execute(
+            "SELECT 1 FROM admin_presence WHERE user_id=? "
+            "AND datetime(last_seen_at) >= datetime('now','-5 minutes')", (admin_id,)
+        )).fetchone()
+    if not active:
+        await callback.answer("Администратор уже не отмечается активным.", show_alert=True)
+        return
+    await state.clear()
+    await state.update_data(target_admin=admin_id)
+    await state.set_state(TesterContact.waiting)
+    await callback.answer()
+    await callback.message.answer(
+        f"✉️ Напиши сообщение администратору {admin_id}. Для отмены — /cancel."
+    )
+
+
+async def deliver_tester_message(message: Message, state: FSMContext, is_bug=False):
+    body = (message.text or "").strip()
+    if body == "/cancel":
+        await state.clear()
+        await message.answer("Отправка отменена.")
+        return
+    if not body or len(body) > 3000:
+        await message.answer("Напиши текст от 1 до 3000 символов или /cancel.")
+        return
+    data = await state.get_data()
+    sender = message.from_user
+    header = (
+        "🐞 СООБЩЕНИЕ ОБ ОШИБКЕ ОТ ТЕСТИРОВЩИКА"
+        if is_bug else "✉️ СООБЩЕНИЕ ТЕСТИРОВЩИКА АДМИНИСТРАТОРУ"
+    )
+    targets = list(ADMIN_IDS) if is_bug else [data.get("target_admin")]
+    delivered = 0
+    for admin_id in targets:
+        if not admin_id:
+            continue
+        try:
+            await bot.send_message(
+                admin_id,
+                f"{header}\n\nОт: {sender.full_name} (ID {sender.id})\n"
+                f"Username: @{sender.username}" if sender.username else
+                f"{header}\n\nОт: {sender.full_name} (ID {sender.id})\n"
+                f"Username: не указан"
+            )
+            await bot.send_message(admin_id, body)
+            delivered += 1
+        except Exception:
+            logging.exception("Tester message delivery failed to admin %s", admin_id)
+    await state.clear()
+    await message.answer(
+        "✅ Сообщение отправлено администрации." if delivered
+        else "⚠️ Не удалось доставить сообщение. Попробуй позже."
+    )
+
+
+@dp.message(TesterFeedback.waiting)
+async def tester_feedback_send(message: Message, state: FSMContext):
+    await deliver_tester_message(message, state, is_bug=True)
+
+
+@dp.message(TesterContact.waiting)
+async def tester_contact_send(message: Message, state: FSMContext):
+    await deliver_tester_message(message, state, is_bug=False)
+
+
+@dp.message(Command("testerreply"))
+async def tester_reply(message: Message):
+    if message.from_user.id not in ADMIN_IDS:
+        await message.answer("⛔ Команда доступна только администраторам.")
+        return
+    parts = (message.text or "").split(maxsplit=2)
+    if len(parts) != 3 or not parts[1].isdigit():
+        await message.answer("Использование: /testerreply USER_ID текст ответа")
+        return
+    try:
+        await bot.send_message(
+            int(parts[1]), "💬 ОТВЕТ АДМИНИСТРАЦИИ MOONDATE\n\n" + parts[2]
+        )
+        await message.answer("✅ Ответ тестировщику отправлен.")
+    except Exception:
+        await message.answer("⚠️ Не удалось отправить ответ пользователю.")
+
+
 @dp.message(Command("admin"))
 async def admin_command(message: Message):
-    if not await admin_only(message):
+    if message.from_user.id not in ADMIN_IDS:
+        await message.answer("⛔ Команда доступна только администратору.")
         return
     await message.answer("🛡️ АДМИН-ПАНЕЛЬ MOONDATE", reply_markup=admin_menu())
 
