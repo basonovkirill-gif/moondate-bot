@@ -16,7 +16,7 @@ from aiogram.fsm.storage.memory import MemoryStorage
 
 
 TOKEN = os.environ["BOT_TOKEN"]
-ADMIN_ID = int(os.getenv("ADMIN_ID", "2033716612"))
+ADMIN_ID = 2033716612
 DB = "moondate.db"
 SUBSCRIPTION_CHAT_ID = -1005996215141
 SUBSCRIPTION_URL = "https://t.me/+LMx6b1E5oEVkZjVi"
