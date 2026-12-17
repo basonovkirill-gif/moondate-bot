@@ -43,39 +43,36 @@ ROOM_NAMES = {
 
 
 class Registration(StatesGroup):
+    age = State()
     nickname = State()
+    gender = State()
+    preference = State()
+    city = State()
+    about = State()
     interests = State()
 
 
 def menu():
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(
-            text="👤 Мой профиль", callback_data="profile"
-        )],
-        [InlineKeyboardButton(
-            text="✏️ Редактировать профиль", callback_data="edit"
-        )],
-        [InlineKeyboardButton(
-            text="🎵 Мои интересы", callback_data="interests"
-        )],
-        [InlineKeyboardButton(
-            text="💬 Сообщества", callback_data="community"
-        )],
-        [InlineKeyboardButton(
-            text="🎮 Игры", callback_data="games"
-        )],
-        [InlineKeyboardButton(
-            text="🛡️ Безопасность", callback_data="safety"
-        )],
-        [InlineKeyboardButton(
-            text="🗑️ Удалить профиль", callback_data="delete"
-        )]
+        [InlineKeyboardButton(text="👤 Мой профиль", callback_data="profile")],
+        [InlineKeyboardButton(text="✏️ Редактировать профиль", callback_data="edit")],
+        [InlineKeyboardButton(text="🎵 Мои интересы", callback_data="interests")],
+        [InlineKeyboardButton(text="💬 Сообщества", callback_data="community")],
+        [InlineKeyboardButton(text="🎮 Игры", callback_data="games")],
+        [InlineKeyboardButton(text="🛡️ Безопасность", callback_data="safety")],
+        [InlineKeyboardButton(text="🗑️ Удалить профиль", callback_data="delete")]
+    ])
+
+
+def choices(items, prefix):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=label, callback_data=f"{prefix}:{value}")]
+        for value, label in items
     ])
 
 
 def interest_menu(selected=None):
     selected = selected or []
-
     rows = []
 
     for value, label in INTERESTS.items():
@@ -88,10 +85,7 @@ def interest_menu(selected=None):
         ])
 
     rows.append([
-        InlineKeyboardButton(
-            text="💙 Сохранить",
-            callback_data="interest_done"
-        )
+        InlineKeyboardButton(text="💙 Сохранить", callback_data="interest_done")
     ])
 
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -99,7 +93,6 @@ def interest_menu(selected=None):
 
 async def init_db():
     async with aiosqlite.connect(DB) as db:
-
         await db.execute("""
             CREATE TABLE IF NOT EXISTS users (
                 user_id INTEGER PRIMARY KEY,
@@ -109,17 +102,25 @@ async def init_db():
             )
         """)
 
-        columns = await (
-            await db.execute("PRAGMA table_info(users)")
-        ).fetchall()
+        columns = await (await db.execute(
+            "PRAGMA table_info(users)"
+        )).fetchall()
 
-        column_names = [column[1] for column in columns]
+        existing = [column[1] for column in columns]
 
-        if "age_confirmed" not in column_names:
-            await db.execute(
-                "ALTER TABLE users ADD COLUMN age_confirmed "
-                "INTEGER DEFAULT 0"
-            )
+        additions = {
+            "age": "INTEGER DEFAULT 0",
+            "gender": "TEXT DEFAULT ''",
+            "preference": "TEXT DEFAULT ''",
+            "city": "TEXT DEFAULT ''",
+            "about": "TEXT DEFAULT ''"
+        }
+
+        for column, definition in additions.items():
+            if column not in existing:
+                await db.execute(
+                    f"ALTER TABLE users ADD COLUMN {column} {definition}"
+                )
 
         await db.execute("""
             CREATE TABLE IF NOT EXISTS reports (
@@ -147,20 +148,18 @@ async def init_db():
 
 async def get_user(user_id):
     async with aiosqlite.connect(DB) as db:
-        cursor = await db.execute(
-            """
-            SELECT nickname, interests, age_confirmed
+        cursor = await db.execute("""
+            SELECT nickname, interests, age_confirmed,
+                   age, gender, preference, city, about
             FROM users WHERE user_id=?
-            """,
-            (user_id,)
-        )
+        """, (user_id,))
         return await cursor.fetchone()
 
 
 async def is_blocked(user_id):
     async with aiosqlite.connect(DB) as db:
         cursor = await db.execute(
-            "SELECT user_id FROM blocked WHERE user_id=?",
+            "SELECT 1 FROM blocked WHERE user_id=?",
             (user_id,)
         )
         return await cursor.fetchone() is not None
@@ -168,9 +167,19 @@ async def is_blocked(user_id):
 
 async def admin_only(message):
     if not ADMIN_ID or message.from_user.id != ADMIN_ID:
-        await message.answer("⛔ Эта команда доступна только администратору.")
+        await message.answer("⛔ Команда доступна только администратору.")
         return False
     return True
+
+
+async def begin_profile(message, state):
+    await state.clear()
+    await state.set_state(Registration.age)
+    await message.answer(
+        "🌙 Создание анкеты MoonDate\n\n"
+        "Введи свой возраст числом.\n"
+        "Возраст нужен для разделения возрастных категорий."
+    )
 
 
 @dp.message(CommandStart())
@@ -185,82 +194,235 @@ async def start(message: Message, state: FSMContext):
 
     if user and user[2]:
         await message.answer(
-            "🌙 С возвращением в MoonDate!",
+            "🌙 С возвращением в MoonDate 3.0!",
             reply_markup=menu()
         )
         return
 
     await message.answer(
-        "🌙 Добро пожаловать в MoonDate 2.0!\n\n"
-        "Платформа для общения по интересам и поиска друзей.\n\n"
-        "Не публикуй адрес, телефон, пароли и личные фотографии.\n"
-        "Сервис предназначен для пользователей 13–17 лет."
+        "🌙 Добро пожаловать в MoonDate 3.0!\n\n"
+        "Здесь можно общаться по интересам, участвовать "
+        "в играх и находить тематические сообщества.\n\n"
+        "Не публикуй адрес, телефон, пароли и личные данные."
     )
 
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(
-            text="Мне от 13 до 17 лет",
-            callback_data="confirm_age"
-        )]
-    ])
-
-    await message.answer(
-        "Подтверди, что тебе от 13 до 17 лет:",
-        reply_markup=kb
-    )
+    await begin_profile(message, state)
 
 
-@dp.callback_query(F.data == "confirm_age")
-async def confirm_age(callback: CallbackQuery, state: FSMContext):
-    await callback.answer()
+@dp.message(Registration.age)
+async def enter_age(message: Message, state: FSMContext):
+    value = (message.text or "").strip()
 
-    if await is_blocked(callback.from_user.id):
-        await callback.message.answer("⛔ Аккаунт заблокирован.")
+    if not value.isdigit() or not 13 <= int(value) <= 99:
+        await message.answer("Введи возраст от 13 до 99 лет.")
         return
 
-    user = await get_user(callback.from_user.id)
-
-    if user:
-        async with aiosqlite.connect(DB) as db:
-            await db.execute(
-                "UPDATE users SET age_confirmed=1 WHERE user_id=?",
-                (callback.from_user.id,)
-            )
-            await db.commit()
-
-        await callback.message.answer(
-            "💙 Подтверждение принято!",
-            reply_markup=menu()
-        )
-        return
-
+    await state.update_data(age=int(value))
     await state.set_state(Registration.nickname)
-    await callback.message.answer(
-        "Придумай псевдоним от 2 до 20 символов."
-    )
+    await message.answer("Придумай псевдоним от 2 до 20 символов.")
 
 
 @dp.message(Registration.nickname)
-async def nickname(message: Message, state: FSMContext):
+async def enter_nickname(message: Message, state: FSMContext):
     name = (message.text or "").strip()
 
     if not 2 <= len(name) <= 20 or "@" in name:
-        await message.answer(
-            "Псевдоним должен содержать 2–20 символов и не содержать @."
-        )
+        await message.answer("Псевдоним должен содержать 2–20 символов и не содержать @.")
         return
 
-    await state.update_data(
-        nickname=name,
-        interests=[],
-        editing=False
+    await state.update_data(nickname=name)
+    await state.set_state(Registration.gender)
+
+    await message.answer(
+        "Укажи свой пол:",
+        reply_markup=choices([
+            ("Парень", "👨 Парень"),
+            ("Девушка", "👩 Девушка"),
+            ("Не указывать", "🤍 Не указывать")
+        ], "gender")
     )
 
+
+@dp.callback_query(F.data.startswith("gender:"))
+async def choose_gender(callback: CallbackQuery, state: FSMContext):
+    value = callback.data.split(":", 1)[1]
+
+    if value not in ("Парень", "Девушка", "Не указывать"):
+        await callback.answer("Некорректный выбор.", show_alert=True)
+        return
+
+    await state.update_data(gender=value)
+    await state.set_state(Registration.preference)
+
+    await callback.message.answer(
+        "Кого предпочитаешь видеть в тематических сообществах?",
+        reply_markup=choices([
+            ("Парни", "👨 Парни"),
+            ("Девушки", "👩 Девушки"),
+            ("Все", "🌍 Все")
+        ], "pref")
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("pref:"))
+async def choose_preference(callback: CallbackQuery, state: FSMContext):
+    value = callback.data.split(":", 1)[1]
+
+    if value not in ("Парни", "Девушки", "Все"):
+        await callback.answer("Некорректный выбор.", show_alert=True)
+        return
+
+    await state.update_data(preference=value)
+    await state.set_state(Registration.city)
+
+    await callback.message.answer(
+        "🏙️ Из какого ты города?\n"
+        "Это необязательно. Напиши город или отправь /skip."
+    )
+    await callback.answer()
+
+
+@dp.message(Registration.city)
+async def enter_city(message: Message, state: FSMContext):
+    city = (message.text or "").strip()
+
+    if city == "/skip":
+        city = ""
+
+    elif len(city) > 40 or "@" in city or "/" in city:
+        await message.answer("Укажи только название города или /skip.")
+        return
+
+    await state.update_data(city=city)
+    await state.set_state(Registration.about)
+
+    await message.answer(
+        "📝 Напиши немного о себе (до 250 символов).\n"
+        "Или отправь /skip."
+    )
+
+
+@dp.message(Registration.about)
+async def enter_about(message: Message, state: FSMContext):
+    about = (message.text or "").strip()
+
+    if about == "/skip":
+        about = ""
+
+    elif len(about) > 250:
+        await message.answer("Описание должно быть не длиннее 250 символов.")
+        return
+
+    await state.update_data(about=about, interests=[])
     await state.set_state(Registration.interests)
 
     await message.answer(
         "🎵 Выбери интересы. Можно выбрать несколько:",
         reply_markup=interest_menu()
+    )
+
+
+@dp.callback_query(F.data.startswith("interest:"))
+async def choose_interest(callback: CallbackQuery, state: FSMContext):
+    if await is_blocked(callback.from_user.id):
+        await callback.answer("Аккаунт заблокирован.", show_alert=True)
+        return
+
+    if await state.get_state() != Registration.interests.state:
+        await callback.answer("Сначала открой регистрацию или интересы.", show_alert=True)
+        return
+
+    data = await state.get_data()
+    interests = data.get("interests", [])
+
+    value = callback.data.split(":", 1)[1]
+
+    if value not in INTERESTS:
+        await callback.answer("Неизвестный интерес.")
+        return
+
+    if value in interests:
+        interests.remove(value)
+    else:
+        interests.append(value)
+
+    await state.update_data(interests=interests)
+    await callback.message.edit_reply_markup(
+        reply_markup=interest_menu(interests)
+    )
+    await callback.answer("Выбор обновлён.")
+
+
+@dp.callback_query(F.data == "interest_done")
+async def finish_registration(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+
+    if not data.get("nickname") or not data.get("age"):
+        await callback.answer("Сначала заполни анкету.", show_alert=True)
+        return
+
+    interests = ", ".join(data.get("interests", []))
+
+    async with aiosqlite.connect(DB) as db:
+        await db.execute("""
+            INSERT INTO users
+                (user_id, nickname, interests, age_confirmed,
+                 age, gender, preference, city, about)
+            VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                nickname=excluded.nickname,
+                interests=excluded.interests,
+                age=excluded.age,
+                gender=excluded.gender,
+                preference=excluded.preference,
+                city=excluded.city,
+                about=excluded.about,
+                age_confirmed=1
+        """, (
+            callback.from_user.id,
+            data["nickname"],
+            interests,
+            data["age"],
+            data["gender"],
+            data["preference"],
+            data.get("city", ""),
+            data.get("about", "")
+        ))
+        await db.commit()
+
+    await state.clear()
+    await callback.answer("Анкета сохранена!")
+
+    await callback.message.answer(
+        "💙 Твоя анкета создана!\n"
+        "Добро пожаловать в MoonDate 3.0.",
+        reply_markup=menu()
+    )
+
+
+@dp.callback_query(F.data == "profile")
+async def profile(callback: CallbackQuery):
+    await callback.answer()
+
+    user = await get_user(callback.from_user.id)
+
+    if not user:
+        await callback.message.answer("Сначала отправь /start.")
+        return
+
+    age = user[3]
+    age_group = "13–17" if age <= 17 else "18+"
+
+    await callback.message.answer(
+        "👤 ТВОЯ АНКЕТА\n\n"
+        f"Псевдоним: {user[0]}\n"
+        f"Возрастная категория: {age_group}\n"
+        f"Пол: {user[4] or 'Не указан'}\n"
+        f"Предпочтения: {user[5] or 'Не указаны'}\n"
+        f"Город: {user[6] or 'Не указан'}\n"
+        f"О себе: {user[7] or 'Не заполнено'}\n"
+        f"Интересы: {user[1] or 'Не выбраны'}"
     )
 
 
@@ -274,16 +436,7 @@ async def edit_profile(callback: CallbackQuery, state: FSMContext):
         await callback.message.answer("Сначала отправь /start.")
         return
 
-    await state.clear()
-    await state.set_state(Registration.nickname)
-    await state.update_data(
-        interests=user[1].split(", ") if user[1] else [],
-        editing=True
-    )
-
-    await callback.message.answer(
-        "Введи новый псевдоним:"
-    )
+    await begin_profile(callback.message, state)
 
 
 @dp.callback_query(F.data == "interests")
@@ -302,91 +455,22 @@ async def edit_interests(callback: CallbackQuery, state: FSMContext):
     await state.set_state(Registration.interests)
     await state.update_data(
         nickname=user[0],
-        interests=selected,
-        editing=True
+        age=user[3],
+        gender=user[4],
+        preference=user[5],
+        city=user[6],
+        about=user[7],
+        interests=selected
     )
 
     await callback.message.answer(
-        "Выбери свои интересы:",
+        "Выбери интересы:",
         reply_markup=interest_menu(selected)
     )
 
 
-@dp.callback_query(F.data.startswith("interest:"))
-async def choose_interest(callback: CallbackQuery, state: FSMContext):
-    if await is_blocked(callback.from_user.id):
-        await callback.answer("Аккаунт заблокирован.", show_alert=True)
-        return
-
-    if await state.get_state() != Registration.interests.state:
-        await callback.answer("Сначала открой выбор интересов.", show_alert=True)
-        return
-
-    data = await state.get_data()
-    interests = data.get("interests", [])
-
-    value = callback.data.split(":", 1)[1]
-
-    if value not in INTERESTS:
-        await callback.answer("Неизвестный интерес.")
-        return
-
-    if value in interests:
-        interests.remove(value)
-    else:
-        interests.append(value)
-
-    await state.update_data(interests=interests)
-
-    await callback.message.edit_reply_markup(
-        reply_markup=interest_menu(interests)
-    )
-
-    await callback.answer("Выбор обновлён.")
-
-
-@dp.callback_query(F.data == "interest_done")
-async def finish_registration(callback: CallbackQuery, state: FSMContext):
-    data = await state.get_data()
-
-    if not data.get("nickname"):
-        await callback.answer(
-            "Сначала введи псевдоним.",
-            show_alert=True
-        )
-        return
-
-    interests = ", ".join(data.get("interests", []))
-
-    async with aiosqlite.connect(DB) as db:
-        await db.execute(
-            """
-            INSERT INTO users
-                (user_id, nickname, interests, age_confirmed)
-            VALUES (?, ?, ?, 1)
-            ON CONFLICT(user_id) DO UPDATE SET
-                nickname=excluded.nickname,
-                interests=excluded.interests
-            """,
-            (
-                callback.from_user.id,
-                data["nickname"],
-                interests
-            )
-        )
-        await db.commit()
-
-    await state.clear()
-    await callback.answer("Сохранено!")
-
-    await callback.message.answer(
-        "💙 Профиль сохранён!",
-        reply_markup=menu()
-    )
-
-
-@dp.callback_query(F.data == "profile")
-async def profile(callback: CallbackQuery):
+@dp.callback_query(F.data == "community")
+async def community(callback: CallbackQuery):
     await callback.answer()
 
     user = await get_user(callback.from_user.id)
@@ -395,29 +479,12 @@ async def profile(callback: CallbackQuery):
         await callback.message.answer("Сначала отправь /start.")
         return
 
-    await callback.message.answer(
-        "👤 ТВОЙ ПРОФИЛЬ\n\n"
-        f"Псевдоним: {user[0]}\n"
-        f"Возрастная группа: 13–17 (подтверждена)\n"
-        f"Интересы: {user[1] or 'Не выбраны'}"
-    )
-
-
-@dp.callback_query(F.data == "community")
-async def community(callback: CallbackQuery):
-    await callback.answer()
-
     async with aiosqlite.connect(DB) as db:
-        cursor = await db.execute(
-            "SELECT category, link FROM rooms"
-        )
+        cursor = await db.execute("SELECT category, link FROM rooms")
         rooms = await cursor.fetchall()
 
     if not rooms:
-        await callback.message.answer(
-            "💬 Пока нет подключённых сообществ.\n"
-            "Модератор добавит их позже."
-        )
+        await callback.message.answer("💬 Пока нет подключённых сообществ.")
         return
 
     buttons = []
@@ -425,17 +492,12 @@ async def community(callback: CallbackQuery):
     for category, link in rooms:
         name = ROOM_NAMES.get(category, category)
         buttons.append([
-            InlineKeyboardButton(
-                text=f"💬 {name}",
-                url=link
-            )
+            InlineKeyboardButton(text=f"💬 {name}", url=link)
         ])
 
     await callback.message.answer(
         "💙 Выбери тематическое сообщество:",
-        reply_markup=InlineKeyboardMarkup(
-            inline_keyboard=buttons
-        )
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
     )
 
 
@@ -467,7 +529,8 @@ async def safety(callback: CallbackQuery):
         "3. Не сообщай пароли и коды.\n"
         "4. Не переходи по подозрительным ссылкам.\n"
         "5. Не соглашайся на встречи с незнакомцами.\n"
-        "6. Не оскорбляй других участников.\n\n"
+        "6. Не оскорбляй других участников.\n"
+        "7. Уважай личные границы других пользователей.\n\n"
         "Для жалобы используй /report."
     )
 
@@ -476,21 +539,13 @@ async def safety(callback: CallbackQuery):
 async def delete_profile(callback: CallbackQuery):
     await callback.answer()
 
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(
-                text="Да, удалить",
-                callback_data="delete_yes"
-            ),
-            InlineKeyboardButton(
-                text="Отмена",
-                callback_data="delete_no"
-            )
-        ]
-    ])
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Да, удалить", callback_data="delete_yes"),
+        InlineKeyboardButton(text="Отмена", callback_data="delete_no")
+    ]])
 
     await callback.message.answer(
-        "⚠️ Удалить профиль и связанные с ним данные?",
+        "⚠️ Удалить профиль и связанные данные?",
         reply_markup=kb
     )
 
@@ -498,38 +553,22 @@ async def delete_profile(callback: CallbackQuery):
 @dp.callback_query(F.data == "delete_no")
 async def delete_no(callback: CallbackQuery):
     await callback.answer("Отменено.")
-    await callback.message.answer(
-        "Профиль сохранён.",
-        reply_markup=menu()
-    )
+    await callback.message.answer("Профиль сохранён.", reply_markup=menu())
 
 
 @dp.callback_query(F.data == "delete_yes")
 async def delete_yes(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
-
     user_id = callback.from_user.id
 
     async with aiosqlite.connect(DB) as db:
-        await db.execute(
-            "DELETE FROM users WHERE user_id=?",
-            (user_id,)
-        )
-        await db.execute(
-            "DELETE FROM reports WHERE reporter=?",
-            (user_id,)
-        )
-        await db.execute(
-            "DELETE FROM blocked WHERE user_id=?",
-            (user_id,)
-        )
+        await db.execute("DELETE FROM users WHERE user_id=?", (user_id,))
+        await db.execute("DELETE FROM reports WHERE reporter=?", (user_id,))
         await db.commit()
 
     await state.clear()
-
     await callback.message.answer(
-        "🗑️ Профиль и связанные данные удалены.\n"
-        "Для новой регистрации отправь /start."
+        "🗑️ Профиль удалён. Для новой регистрации отправь /start."
     )
 
 
@@ -538,9 +577,7 @@ async def report(message: Message):
     reason = (message.text or "").replace("/report", "", 1).strip()
 
     if len(reason) < 3:
-        await message.answer(
-            "Напиши причину жалобы:\n/report описание проблемы"
-        )
+        await message.answer("Использование: /report описание проблемы")
         return
 
     async with aiosqlite.connect(DB) as db:
@@ -561,9 +598,7 @@ async def report(message: Message):
         except Exception:
             pass
 
-    await message.answer(
-        "💙 Жалоба отправлена модератору."
-    )
+    await message.answer("💙 Жалоба отправлена модератору.")
 
 
 @dp.message(Command("block"))
@@ -575,9 +610,7 @@ async def block(message: Message):
         )
         await db.commit()
 
-    await message.answer(
-        "Твой аккаунт отключён от участия в MoonDate."
-    )
+    await message.answer("Твой аккаунт отключён от MoonDate.")
 
 
 @dp.message(Command("reports"))
@@ -587,10 +620,7 @@ async def reports(message: Message):
 
     async with aiosqlite.connect(DB) as db:
         cursor = await db.execute(
-            """
-            SELECT id, reporter, reason
-            FROM reports ORDER BY id DESC LIMIT 10
-            """
+            "SELECT id, reporter, reason FROM reports ORDER BY id DESC LIMIT 10"
         )
         rows = await cursor.fetchall()
 
@@ -643,10 +673,7 @@ async def admin_unban(message: Message):
     target = int(parts[1])
 
     async with aiosqlite.connect(DB) as db:
-        await db.execute(
-            "DELETE FROM blocked WHERE user_id=?",
-            (target,)
-        )
+        await db.execute("DELETE FROM blocked WHERE user_id=?", (target,))
         await db.commit()
 
     await message.answer(f"Блокировка {target} снята.")
@@ -681,14 +708,11 @@ async def set_room(message: Message):
         return
 
     async with aiosqlite.connect(DB) as db:
-        await db.execute(
-            """
+        await db.execute("""
             INSERT INTO rooms (category, link)
             VALUES (?, ?)
             ON CONFLICT(category) DO UPDATE SET link=excluded.link
-            """,
-            (category, link)
-        )
+        """, (category, link))
         await db.commit()
 
     await message.answer(
@@ -702,10 +726,29 @@ async def show_menu(message: Message):
         await message.answer("⛔ Аккаунт заблокирован.")
         return
 
-    await message.answer(
-        "🌙 Главное меню MoonDate",
-        reply_markup=menu()
-    )
+    await message.answer("🌙 Главное меню MoonDate", reply_markup=menu())
+
+
+@dp.message(Command("skip"))
+async def skip_command(message: Message, state: FSMContext):
+    current = await state.get_state()
+
+    if current == Registration.city.state:
+        await state.update_data(city="")
+        await state.set_state(Registration.about)
+        await message.answer("📝 Напиши о себе (до 250 символов) или /skip.")
+        return
+
+    if current == Registration.about.state:
+        await state.update_data(about="", interests=[])
+        await state.set_state(Registration.interests)
+        await message.answer(
+            "🎵 Выбери интересы:",
+            reply_markup=interest_menu()
+        )
+        return
+
+    await message.answer("Сейчас пропустить этот шаг нельзя.")
 
 
 @dp.message()
@@ -713,15 +756,12 @@ async def unknown(message: Message):
     if await is_blocked(message.from_user.id):
         return
 
-    await message.answer(
-        "Я пока не понял команду.\n"
-        "Используй /menu."
-    )
+    await message.answer("Я пока не понял команду. Используй /menu.")
 
 
 async def main():
     await init_db()
-    print("MoonDate 2.0 запущен!")
+    print("MoonDate 3.0 запущен!")
     await dp.start_polling(bot)
 
 
