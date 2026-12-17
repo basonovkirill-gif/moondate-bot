@@ -266,6 +266,25 @@ async def is_blocked(user_id):
         return await cur.fetchone() is not None
 
 
+async def is_tester(user_id):
+    if user_id in ADMIN_IDS:
+        return True
+    async with aiosqlite.connect(DB) as db:
+        cur = await db.execute("SELECT 1 FROM testers WHERE user_id=?", (user_id,))
+        return await cur.fetchone() is not None
+
+
+async def tester_only(event):
+    user = event.from_user
+    if user and await is_tester(user.id):
+        return True
+    if isinstance(event, Message):
+        await event.answer("⛔ Панель доступна только тестировщикам и администраторам.")
+    else:
+        await event.answer("⛔ Панель доступна только тестировщикам и администраторам.", show_alert=True)
+    return False
+
+
 async def is_subscribed(user_id):
     try:
         member = await bot.get_chat_member(SUBSCRIPTION_CHAT_ID, user_id)
@@ -1278,10 +1297,12 @@ async def self_block(message: Message):
 
 @dp.message(Command("testing"))
 async def testing_panel(message: Message, state: FSMContext, user_id=None):
-    await state.clear()
     user_id = user_id or message.from_user.id
+    if not await is_tester(user_id):
+        await message.answer("⛔ Панель доступна только тестировщикам и администраторам.")
+        return
+    await state.clear()
     async with aiosqlite.connect(DB) as db:
-        await db.execute("INSERT OR IGNORE INTO testers(user_id) VALUES (?)", (user_id,))
         admins = await (await db.execute(
             "SELECT user_id FROM admin_presence WHERE user_id IN (%s) "
             "AND datetime(last_seen_at) >= datetime('now','-5 minutes') ORDER BY user_id"
@@ -1313,12 +1334,16 @@ async def testing_panel(message: Message, state: FSMContext, user_id=None):
 
 @dp.callback_query(F.data == "testing:refresh")
 async def testing_refresh(callback: CallbackQuery, state: FSMContext):
+    if not await tester_only(callback):
+        return
     await callback.answer("Обновляю список.")
     await testing_panel(callback.message, state, user_id=callback.from_user.id)
 
 
 @dp.callback_query(F.data == "testing:bug")
 async def testing_bug(callback: CallbackQuery, state: FSMContext):
+    if not await tester_only(callback):
+        return
     await state.clear()
     await state.set_state(TesterFeedback.waiting)
     await callback.answer()
@@ -1331,6 +1356,8 @@ async def testing_bug(callback: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data.startswith("testing:contact:"))
 async def testing_contact(callback: CallbackQuery, state: FSMContext):
+    if not await tester_only(callback):
+        return
     try:
         admin_id = int(callback.data.rsplit(":", 1)[1])
     except (ValueError, IndexError):
@@ -1357,6 +1384,9 @@ async def testing_contact(callback: CallbackQuery, state: FSMContext):
 
 
 async def deliver_tester_message(message: Message, state: FSMContext, is_bug=False):
+    if not await tester_only(message):
+        await state.clear()
+        return
     body = (message.text or "").strip()
     if body == "/cancel":
         await state.clear()
