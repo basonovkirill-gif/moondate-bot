@@ -62,15 +62,24 @@ def kb(rows):
 
 
 def main_menu():
+    # Compact two-column layout makes the main screen easier to scan on mobile.
     return kb([
-        [InlineKeyboardButton(text="👤 Моя анкета", callback_data="profile")],
-        [InlineKeyboardButton(text="🔎 Смотреть анкеты", callback_data="browse")],
-        [InlineKeyboardButton(text="💞 Взаимные симпатии", callback_data="matches")],
-        [InlineKeyboardButton(text="🎮 Мини-игры", callback_data="games")],
-        [InlineKeyboardButton(text="✏️ Редактировать анкету", callback_data="edit")],
-        [InlineKeyboardButton(text="🖼️ Фото/видео анкеты", callback_data="edit_media")],
-        [InlineKeyboardButton(text="🛡️ Безопасность", callback_data="safety")],
-        [InlineKeyboardButton(text="🗑 Удалить анкету", callback_data="delete")]
+        [
+            InlineKeyboardButton(text="👤 Моя анкета", callback_data="profile"),
+            InlineKeyboardButton(text="🔎 Смотреть", callback_data="browse")
+        ],
+        [
+            InlineKeyboardButton(text="💞 Симпатии", callback_data="matches"),
+            InlineKeyboardButton(text="🎮 Игры", callback_data="games")
+        ],
+        [
+            InlineKeyboardButton(text="✏️ Изменить", callback_data="edit"),
+            InlineKeyboardButton(text="🖼️ Медиа", callback_data="edit_media")
+        ],
+        [
+            InlineKeyboardButton(text="🛡️ Безопасность", callback_data="safety"),
+            InlineKeyboardButton(text="🗑 Удалить анкету", callback_data="delete")
+        ]
     ])
 
 
@@ -594,23 +603,31 @@ async def remove_profile_media(callback: CallbackQuery, state: FSMContext):
 
 
 def render_profile(user, own=False):
-    age = user[4]
     is_admin = user[0] == ADMIN_ID
     lines = [
-        "👤 " + ("ТВОЯ АНКЕТА" if own else "АНКЕТА"),
+        "🌙  M O O N D A T E",
+        "━━━━━━━━━━━━━━━━━━",
+        "✨ МОЯ АНКЕТА" if own else "✨ АНКЕТА УЧАСТНИКА",
+        "",
+        f"👤  {user[1]}  ·  {user[4]} лет",
+        f"📍  {user[7] or 'Город не указан'}",
+        "",
+        "💬  О СЕБЕ",
+        user[8] or "Пока ничего не рассказано.",
+        "",
+        "💫  ИНТЕРЕСЫ",
+        user[2] or "Пока не выбраны"
     ]
     if is_admin:
-        lines.append("🌟 🛡️ АДМИНИСТРАТОР MOONDATE")
-    lines.extend([
-        f"Псевдоним: {user[1]}",
-        f"Возраст: {age}",
-        f"Город: {user[7] or 'Не указан'}",
-        f"О себе: {user[8] or 'Не заполнено'}",
-        f"Интересы: {user[2] or 'Не выбраны'}"
-    ])
+        lines.extend(["", "🌟 🛡️ АДМИНИСТРАТОР MOONDATE"])
     if own:
-        lines.append(f"Пол: {user[5] or 'Не указан'}")
-        lines.append(f"Показывать: {user[6] or 'Все'}")
+        lines.extend([
+            "",
+            "━━━━━━━━━━━━━━━━━━",
+            "⚙️  НАСТРОЙКИ АНКЕТЫ",
+            f"Пол: {user[5] or 'Не указан'}",
+            f"Кого показывать: {user[6] or 'Все'}"
+        ])
     return "\n".join(lines)
 
 
@@ -697,10 +714,13 @@ async def show_next_profile(message, user_id):
         return
     await send_profile_card(
         message, candidate,
-        reply_markup=kb([[
-            InlineKeyboardButton(text="❤️ Нравится", callback_data=f"like:{candidate[0]}"),
-            InlineKeyboardButton(text="👎 Пропустить", callback_data=f"skip:{candidate[0]}")
-        ], [InlineKeyboardButton(text="🏠 Меню", callback_data="home")]])
+        reply_markup=kb([
+            [
+                InlineKeyboardButton(text="💙 Нравится", callback_data=f"like:{candidate[0]}"),
+                InlineKeyboardButton(text="⏭ Пропустить", callback_data=f"skip:{candidate[0]}")
+            ],
+            [InlineKeyboardButton(text="🌙 В главное меню", callback_data="home")]
+        ])
     )
 
 
@@ -780,10 +800,13 @@ async def notify_incoming_like(user_id):
     try:
         await bot.send_message(
             user_id,
-            "❤️ " + incoming_likes_text(counts) + "\n\nПоказать анкеты?",
+            "💌  ТЕБЕ ПОСТАВИЛИ ЛАЙК\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            + incoming_likes_text(counts)
+            + "\n\nОткроем анкеты?",
             reply_markup=kb([
-                [InlineKeyboardButton(text="👀 1. Покажи", callback_data="incoming:show")],
-                [InlineKeyboardButton(text="🙈 2. Игнор", callback_data="incoming:ignore")]
+                [InlineKeyboardButton(text="💙 Посмотреть анкеты", callback_data="incoming:show")],
+                [InlineKeyboardButton(text="Позже", callback_data="incoming:ignore")]
             ])
         )
     except Exception:
@@ -866,10 +889,14 @@ async def inactive_user_reminder_loop():
                     try:
                         await bot.send_message(
                             user_id,
-                            "🌙 Подобрал тебе пару интересных анкет по твоим предпочтениям! Показать?",
+                            "🌙  MOONDATE СОСКУЧИЛСЯ ПО ТЕБЕ\n"
+                            "━━━━━━━━━━━━━━━━━━\n"
+                            "Подобрал несколько интересных анкет "
+                            "по твоим предпочтениям.\n\n"
+                            "Заглянем и посмотрим?",
                             reply_markup=kb([
-                                [InlineKeyboardButton(text="👀 Показать", callback_data="inactive:show")],
-                                [InlineKeyboardButton(text="Позже", callback_data="inactive:later")]
+                                [InlineKeyboardButton(text="✨ Смотреть анкеты", callback_data="inactive:show")],
+                                [InlineKeyboardButton(text="Не сейчас", callback_data="inactive:later")]
                             ])
                         )
                     except Exception:
@@ -905,18 +932,22 @@ async def notify_match(user_a, user_b):
     try:
         await bot.send_message(
             user_a,
-            "💞 У вас взаимная симпатия!\n\n"
-            f"Анкета: {b[1]}\n{contact_line(b)}\n\n"
-            "Общайтесь уважительно и не делитесь личными данными."
+            "💞  ВЗАИМНАЯ СИМПАТИЯ!\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"Кажется, вы понравились друг другу.\n\n"
+            f"👤 {b[1]}\n{contact_line(b)}\n\n"
+            "Начинайте общение уважительно и берегите личные данные."
         )
     except Exception:
         logging.exception("Could not notify first match participant")
     try:
         await bot.send_message(
             user_b,
-            "💞 У вас взаимная симпатия!\n\n"
-            f"Анкета: {a[1]}\n{contact_line(a)}\n\n"
-            "Общайтесь уважительно и не делитесь личными данными."
+            "💞  ВЗАИМНАЯ СИМПАТИЯ!\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"Кажется, вы понравились друг другу.\n\n"
+            f"👤 {a[1]}\n{contact_line(a)}\n\n"
+            "Начинайте общение уважительно и берегите личные данные."
         )
     except Exception:
         logging.exception("Could not notify second match participant")
