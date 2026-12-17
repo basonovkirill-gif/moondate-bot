@@ -263,6 +263,23 @@ async def init_db():
                 link TEXT NOT NULL
             )
         """)
+        # Mediated private chats are available only after a mutual match.
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS chat_sessions (
+                user_id INTEGER PRIMARY KEY,
+                partner_id INTEGER NOT NULL,
+                started_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS chat_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sender_id INTEGER NOT NULL,
+                recipient_id INTEGER NOT NULL,
+                body TEXT NOT NULL,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
         await db.commit()
 
 
@@ -1169,32 +1186,24 @@ async def notify_match(user_a, user_b):
     b = await get_user(user_b)
     if not a or not b:
         return
-    def contact_line(user):
-        if user[9]:
-            return f"Telegram: https://t.me/{user[9]}"
-        return "Публичный username не указан."
-    try:
-        await bot.send_message(
-            user_a,
-            "💞  ВЗАИМНАЯ СИМПАТИЯ!\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            f"Кажется, вы понравились друг другу.\n\n"
-            f"👤 {b[1]}\n{contact_line(b)}\n\n"
-            "Начинайте общение уважительно и берегите личные данные."
-        )
-    except Exception:
-        logging.exception("Could not notify first match participant")
-    try:
-        await bot.send_message(
-            user_b,
-            "💞  ВЗАИМНАЯ СИМПАТИЯ!\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            f"Кажется, вы понравились друг другу.\n\n"
-            f"👤 {a[1]}\n{contact_line(a)}\n\n"
-            "Начинайте общение уважительно и берегите личные данные."
-        )
-    except Exception:
-        logging.exception("Could not notify second match participant")
+    # Keep Telegram usernames private until participants independently choose
+    # to share contact details outside MoonDate.
+    for recipient, partner in ((user_a, b), (user_b, a)):
+        try:
+            await bot.send_message(
+                recipient,
+                "💞  ВЗАИМНАЯ СИМПАТИЯ!\\n"
+                "━━━━━━━━━━━━━━━━━━\\n"
+                f"Вы понравились друг другу!\\n\\n"
+                f"👤 {partner[1]}\\n"
+                "Можете начать общение прямо здесь, не раскрывая username.\\n"
+                "Не отправляй адрес, телефон, пароли или личные фото.",
+                reply_markup=kb([[
+                    InlineKeyboardButton(text="💬 Открыть чат", callback_data=f"chat:open:{partner[0]}")
+                ]])
+            )
+        except Exception:
+            logging.exception("Could not notify match participant %s", recipient)
 
 
 @dp.callback_query(F.data.startswith("like:"))
@@ -1237,23 +1246,217 @@ async def like_profile(callback: CallbackQuery):
 async def show_matches(callback: CallbackQuery):
     await callback.answer()
     async with aiosqlite.connect(DB) as db:
-        cur = await db.execute("""
+        rows = await (await db.execute("""
             SELECT user_a, user_b FROM matches
             WHERE user_a=? OR user_b=? ORDER BY created_at DESC
-        """, (callback.from_user.id, callback.from_user.id))
-        rows = await cur.fetchall()
+        """, (callback.from_user.id, callback.from_user.id))).fetchall()
     if not rows:
         await callback.message.answer("Пока взаимных симпатий нет.", reply_markup=main_menu())
         return
     for user_a, user_b in rows[:20]:
         other_id = user_b if user_a == callback.from_user.id else user_a
         other = await get_user(other_id)
-        if not other:
+        if not other or not other[10]:
             continue
-        username = f"https://t.me/{other[9]}" if other[9] else "Публичный username не указан."
         await callback.message.answer(
-            f"💞 Взаимная симпатия\n{other[1]}\n{username}"
+            f"💞 Взаимная симпатия\\n👤 {other[1]}",
+            reply_markup=kb([
+                [InlineKeyboardButton(text="💬 Открыть чат", callback_data=f"chat:open:{other_id}")],
+                [InlineKeyboardButton(text="🚫 Завершить общение", callback_data=f"chat:remove:{other_id}")]
+            ])
         )
+
+
+@dp.callback_query(F.data.startswith("chat:open:"))
+async def open_match_chat(callback: CallbackQuery):
+    try:
+        partner_id = int(callback.data.rsplit(":", 1)[1])
+    except ValueError:
+        await callback.answer("Некорректный пользователь.", show_alert=True)
+        return
+    user_id = callback.from_user.id
+    if partner_id == user_id:
+        await callback.answer("Нельзя открыть чат с собой.", show_alert=True)
+        return
+    async with aiosqlite.connect(DB) as db:
+        match = await (await db.execute("""
+            SELECT 1 FROM matches
+            WHERE (user_a=? AND user_b=?) OR (user_a=? AND user_b=?)
+        """, (user_id, partner_id, partner_id, user_id))).fetchone()
+        users = await (await db.execute("""
+            SELECT user_id, age, active FROM users WHERE user_id IN (?,?)
+        """, (user_id, partner_id))).fetchall()
+        blocked = await (await db.execute("""
+            SELECT user_id FROM blocked
+            WHERE user_id IN (?,?) AND
+              (expires_at IS NULL OR datetime(expires_at) > CURRENT_TIMESTAMP)
+        """, (user_id, partner_id))).fetchall()
+        if not match or len(users) != 2 or blocked or any(not row[2] for row in users):
+            await callback.answer("Чат недоступен. Проверьте совпадение и статус анкет.", show_alert=True)
+            return
+        # A final server-side age-cohort check protects against stale/legacy matches.
+        ages = [row[1] for row in users]
+        if any(age is None for age in ages) or ((ages[0] < 18) != (ages[1] < 18)):
+            await callback.answer("Чат недоступен для этой пары.", show_alert=True)
+            return
+        await db.execute(
+            "INSERT INTO chat_sessions(user_id,partner_id) VALUES (?,?) "
+            "ON CONFLICT(user_id) DO UPDATE SET partner_id=excluded.partner_id,started_at=CURRENT_TIMESTAMP",
+            (user_id, partner_id)
+        )
+        await db.execute(
+            "INSERT INTO chat_sessions(user_id,partner_id) VALUES (?,?) "
+            "ON CONFLICT(user_id) DO UPDATE SET partner_id=excluded.partner_id,started_at=CURRENT_TIMESTAMP",
+            (partner_id, user_id)
+        )
+        await db.commit()
+    partner = await get_user(partner_id)
+    await callback.answer("Чат открыт 💬")
+    await callback.message.answer(
+        f"💬 ЧАТ С {partner[1]}\\n\\n"
+        "Теперь отправляй сюда текстовые сообщения — бот передаст их собеседнику.\\n"
+        "Команды: /endchat — закончить общение. /menu — вернуться в меню.\\n"
+        "Не отправляй личные данные и не соглашайся на давление или просьбы о секретности.",
+        reply_markup=kb([
+            [InlineKeyboardButton(text="🚫 Завершить чат", callback_data="chat:end")],
+            [InlineKeyboardButton(text="🚩 Пожаловаться", callback_data=f"chat:report:{partner_id}")]
+        ])
+    )
+
+
+@dp.callback_query(F.data == "chat:end")
+async def end_match_chat(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    async with aiosqlite.connect(DB) as db:
+        row = await (await db.execute(
+            "SELECT partner_id FROM chat_sessions WHERE user_id=?", (user_id,)
+        )).fetchone()
+        await db.execute("DELETE FROM chat_sessions WHERE user_id=?", (user_id,))
+        if row:
+            await db.execute("DELETE FROM chat_sessions WHERE user_id=? AND partner_id=?",
+                             (row[0], user_id))
+        await db.commit()
+    if row:
+        try:
+            await bot.send_message(row[0], "ℹ️ Собеседник завершил чат. Чтобы общение продолжилось, он должен открыть его снова.")
+        except Exception:
+            pass
+    await callback.answer("Чат завершён.")
+    await callback.message.answer("Чат завершён. Ты можешь открыть его снова из раздела «Симпатии».",
+                                  reply_markup=main_menu())
+
+
+@dp.callback_query(F.data.startswith("chat:remove:"))
+async def remove_match_chat(callback: CallbackQuery):
+    try:
+        partner_id = int(callback.data.rsplit(":", 1)[1])
+    except ValueError:
+        await callback.answer("Некорректный пользователь.", show_alert=True)
+        return
+    user_id = callback.from_user.id
+    async with aiosqlite.connect(DB) as db:
+        await db.execute("DELETE FROM chat_sessions WHERE user_id IN (?,?)", (user_id, partner_id))
+        await db.execute("DELETE FROM matches WHERE (user_a=? AND user_b=?) OR (user_a=? AND user_b=?)",
+                         (user_id, partner_id, partner_id, user_id))
+        await db.commit()
+    await callback.answer("Общение завершено.")
+    await callback.message.answer("Совпадение удалено из списка.", reply_markup=main_menu())
+
+
+@dp.callback_query(F.data.startswith("chat:report:"))
+async def report_chat_partner(callback: CallbackQuery):
+    try:
+        partner_id = int(callback.data.rsplit(":", 1)[1])
+    except ValueError:
+        await callback.answer("Некорректный пользователь.", show_alert=True)
+        return
+    async with aiosqlite.connect(DB) as db:
+        match = await (await db.execute(
+            "SELECT 1 FROM matches WHERE (user_a=? AND user_b=?) OR (user_a=? AND user_b=?)",
+            (callback.from_user.id, partner_id, partner_id, callback.from_user.id)
+        )).fetchone()
+        if not match:
+            await callback.answer("Совпадение не найдено.", show_alert=True)
+            return
+        await db.execute("INSERT INTO reports(reporter,reason) VALUES (?,?)",
+                         (callback.from_user.id, f"Жалоба на собеседника в чате: {partner_id}"))
+        await db.execute("DELETE FROM chat_sessions WHERE user_id IN (?,?)",
+                         (callback.from_user.id, partner_id))
+        await db.commit()
+    for admin_id in ADMIN_IDS:
+        try:
+            await bot.send_message(admin_id, f"🚩 Жалоба из чата MoonDate\\nОт: {callback.from_user.id}\\nНа пользователя: {partner_id}")
+        except Exception:
+            pass
+    await callback.answer("Жалоба отправлена модерации.", show_alert=True)
+    await callback.message.answer("Спасибо. Чат закрыт, жалоба передана модерации.", reply_markup=main_menu())
+
+
+@dp.message(Command("endchat"))
+async def end_chat_command(message: Message):
+    user_id = message.from_user.id
+    async with aiosqlite.connect(DB) as db:
+        row = await (await db.execute(
+            "SELECT partner_id FROM chat_sessions WHERE user_id=?", (user_id,)
+        )).fetchone()
+        await db.execute("DELETE FROM chat_sessions WHERE user_id=?", (user_id,))
+        if row:
+            await db.execute("DELETE FROM chat_sessions WHERE user_id=? AND partner_id=?",
+                             (row[0], user_id))
+        await db.commit()
+    if row:
+        try:
+            await bot.send_message(row[0], "ℹ️ Собеседник завершил чат.")
+        except Exception:
+            pass
+    await message.answer("Чат завершён.", reply_markup=main_menu())
+
+
+@dp.message()
+async def route_match_chat_message(message: Message):
+    if message.chat.type != "private" or not message.from_user:
+        return
+    body = (message.text or "").strip()
+    if not body or body.startswith("/"):
+        return
+    if len(body) > 2000:
+        await message.answer("Сообщение слишком длинное. Максимум — 2000 символов.")
+        return
+    async with aiosqlite.connect(DB) as db:
+        session = await (await db.execute(
+            "SELECT partner_id FROM chat_sessions WHERE user_id=?", (message.from_user.id,)
+        )).fetchone()
+        if not session:
+            return
+        partner_id = session[0]
+        reciprocal = await (await db.execute(
+            "SELECT 1 FROM chat_sessions WHERE user_id=? AND partner_id=?",
+            (partner_id, message.from_user.id)
+        )).fetchone()
+        match = await (await db.execute(
+            "SELECT 1 FROM matches WHERE (user_a=? AND user_b=?) OR (user_a=? AND user_b=?)",
+            (message.from_user.id, partner_id, partner_id, message.from_user.id)
+        )).fetchone()
+        if not reciprocal or not match:
+            await db.execute("DELETE FROM chat_sessions WHERE user_id=?", (message.from_user.id,))
+            await db.commit()
+            await message.answer("Чат больше недоступен. Открой его заново из раздела «Симпатии».")
+            return
+        await db.execute(
+            "INSERT INTO chat_messages(sender_id,recipient_id,body) VALUES (?,?,?)",
+            (message.from_user.id, partner_id, body)
+        )
+        await db.commit()
+    sender = await get_user(message.from_user.id)
+    try:
+        await bot.send_message(
+            partner_id,
+            f"💬 {sender[1]}:\\n{body}\\n\\n"
+            "Ответь сообщением в этом чате. Для выхода: /endchat"
+        )
+        await message.answer("✓ Отправлено")
+    except Exception:
+        await message.answer("Не удалось доставить сообщение. Собеседник мог заблокировать бота.")
 
 
 @dp.callback_query(F.data == "home")
