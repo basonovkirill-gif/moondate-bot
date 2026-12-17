@@ -753,12 +753,21 @@ async def skip_command(message: Message, state: FSMContext):
     await message.answer("Сейчас пропустить этот шаг нельзя.")
 
 
+
 @dp.message()
 async def unknown(message: Message):
+    # В групповых чатах бот молчит
+    if message.chat.type != "private":
+        return
+
+    # Проверка блокировки
     if await is_blocked(message.from_user.id):
         return
 
-    await message.answer("Я пока не понял команду. Используй /menu.")
+    await message.answer(
+        "🌙 Я пока не понял команду.\n\n"
+        "Используй /menu, чтобы открыть главное меню MoonDate 4.0."
+    )
 
 
 async def main():
