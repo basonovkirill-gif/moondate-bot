@@ -137,11 +137,16 @@ async def init_db():
             "username": "TEXT DEFAULT ''",
             "active": "INTEGER DEFAULT 1",
             "media_type": "TEXT DEFAULT ''",
-            "media_file_id": "TEXT DEFAULT ''"
+            "media_file_id": "TEXT DEFAULT ''",
+            "last_seen_at": "TEXT",
+            "reminder_sent_at": "TEXT"
         }
         for name, definition in migrations.items():
             if name not in columns:
                 await db.execute(f"ALTER TABLE users ADD COLUMN {name} {definition}")
+        await db.execute(
+            "UPDATE users SET last_seen_at=CURRENT_TIMESTAMP WHERE last_seen_at IS NULL"
+        )
 
         await db.execute("""
             CREATE TABLE IF NOT EXISTS likes (
@@ -240,6 +245,24 @@ async def subscription_prompt(message):
 
 class AccessMiddleware(BaseMiddleware):
     async def __call__(self, handler, event, data):
+        # Record real activity from private chats; returning users become eligible
+        # for a fresh reminder only after another full 48 hours of inactivity.
+        activity_user = None
+        if isinstance(event, Message) and event.chat.type == "private":
+            activity_user = event.from_user.id if event.from_user else None
+        elif isinstance(event, CallbackQuery):
+            activity_user = event.from_user.id
+        if activity_user:
+            try:
+                async with aiosqlite.connect(DB) as db:
+                    await db.execute(
+                        "UPDATE users SET last_seen_at=CURRENT_TIMESTAMP, reminder_sent_at=NULL WHERE user_id=?",
+                        (activity_user,)
+                    )
+                    await db.commit()
+            except Exception:
+                logging.exception("Could not update last activity for user %s", activity_user)
+
         if isinstance(event, Message):
             if event.chat.type != "private":
                 return await handler(event, data)
@@ -814,6 +837,60 @@ async def ignore_incoming_likes(callback: CallbackQuery):
         await db.commit()
     await callback.answer("Текущие лайки скрыты.")
     await callback.message.answer("Хорошо, текущие лайки скрыты.", reply_markup=main_menu())
+
+
+async def inactive_user_reminder_loop():
+    """Send at most one reminder after 48h without activity; restart-safe via SQLite."""
+    while True:
+        try:
+            async with aiosqlite.connect(DB) as db:
+                rows = await (await db.execute("""
+                    SELECT u.user_id
+                    FROM users u
+                    WHERE u.active=1 AND u.age_confirmed=1
+                      AND u.last_seen_at IS NOT NULL
+                      AND datetime(u.last_seen_at) <= datetime('now', '-2 days')
+                      AND u.reminder_sent_at IS NULL
+                      AND NOT EXISTS (SELECT 1 FROM blocked b WHERE b.user_id=u.user_id)
+                """)).fetchall()
+                for (user_id,) in rows:
+                    # Claim the reminder before sending to prevent duplicate sends.
+                    cur = await db.execute("""
+                        UPDATE users SET reminder_sent_at=CURRENT_TIMESTAMP
+                        WHERE user_id=? AND reminder_sent_at IS NULL
+                          AND datetime(last_seen_at) <= datetime('now', '-2 days')
+                    """, (user_id,))
+                    if cur.rowcount != 1:
+                        continue
+                    await db.commit()
+                    try:
+                        await bot.send_message(
+                            user_id,
+                            "🌙 Подобрал тебе пару интересных анкет по твоим предпочтениям! Показать?",
+                            reply_markup=kb([
+                                [InlineKeyboardButton(text="👀 Показать", callback_data="inactive:show")],
+                                [InlineKeyboardButton(text="Позже", callback_data="inactive:later")]
+                            ])
+                        )
+                    except Exception:
+                        logging.info("Could not send inactivity reminder to user %s", user_id)
+        except Exception:
+            logging.exception("Inactive reminder loop failed")
+        await asyncio.sleep(3600)
+
+
+@dp.callback_query(F.data == "inactive:show")
+async def inactive_reminder_show(callback: CallbackQuery):
+    await callback.answer("Подбираю анкеты 💙")
+    if callback.message:
+        await show_next_profile(callback.message, callback.from_user.id)
+
+
+@dp.callback_query(F.data == "inactive:later")
+async def inactive_reminder_later(callback: CallbackQuery):
+    await callback.answer("Хорошо, напомню в следующий раз.")
+    if callback.message:
+        await callback.message.answer("Хорошо! Заглядывай, когда будет удобно.", reply_markup=main_menu())
 
 
 async def notify_match(user_a, user_b):
@@ -1436,7 +1513,15 @@ async def unknown(message: Message):
 async def main():
     await init_db()
     logging.info("MoonDate %s started", VERSION)
-    await dp.start_polling(bot)
+    reminder_task = asyncio.create_task(inactive_user_reminder_loop())
+    try:
+        await dp.start_polling(bot)
+    finally:
+        reminder_task.cancel()
+        try:
+            await reminder_task
+        except asyncio.CancelledError:
+            pass
 
 
 if __name__ == "__main__":
