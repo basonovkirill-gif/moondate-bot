@@ -21,7 +21,7 @@ DB = "moondate.db"
 SUBSCRIPTION_CHAT_ID = -1005996215141
 SUBSCRIPTION_URL = "https://t.me/+LMx6b1E5oEVkZjVi"
 MIN_AGE = 13
-MAX_AGE = 17
+MAX_AGE = 120
 
 logging.basicConfig(level=logging.INFO)
 bot = Bot(TOKEN)
@@ -258,8 +258,9 @@ async def begin_profile(message, state):
     await state.set_state(Registration.age)
     await message.answer(
         "🌙 Создание анкеты MoonDate\n\n"
-        "В проекте доступны анкеты только для пользователей 13–17 лет. "
-        "Введи свой возраст числом."
+        "В MoonDate анкеты доступны с 13 лет. "
+        "Введи свой возраст числом (от 13 до 120). "
+        "Анкеты несовершеннолетних и взрослых показываются отдельно."
     )
 
 
@@ -323,7 +324,7 @@ async def check_subscription(callback: CallbackQuery, state: FSMContext):
 async def enter_age(message: Message, state: FSMContext):
     raw = (message.text or "").strip()
     if not raw.isdigit() or not MIN_AGE <= int(raw) <= MAX_AGE:
-        await message.answer("Для безопасного общения в этой версии доступны анкеты 13–17 лет. Введи возраст от 13 до 17.")
+        await message.answer("Введи возраст числом от 13 до 120.")
         return
     await state.update_data(age=int(raw))
     await state.set_state(Registration.nickname)
@@ -491,10 +492,18 @@ def mutually_compatible(a, b):
     return preference_accepts(a[6], b[5]) and preference_accepts(b[6], a[5])
 
 
+def age_range_for(age):
+    # Never mix minors with adults. Within each group, show only +/- one year.
+    if age < 18:
+        return max(13, age - 1), min(17, age + 1)
+    return max(18, age - 1), min(120, age + 1)
+
+
 async def next_profile(user_id):
     me = await get_user(user_id)
     if not me or not me[3] or not me[10]:
         return None
+    min_age, max_age = age_range_for(me[4])
     async with aiosqlite.connect(DB) as db:
         cur = await db.execute("""
             SELECT u.user_id, u.nickname, u.interests, u.age_confirmed, u.age,
@@ -509,7 +518,7 @@ async def next_profile(user_id):
                     WHERE (m.user_a=? AND m.user_b=u.user_id)
                        OR (m.user_b=? AND m.user_a=u.user_id))
             ORDER BY RANDOM() LIMIT 30
-        """, (user_id, MIN_AGE, MAX_AGE, user_id, user_id, user_id, user_id))
+        """, (user_id, min_age, max_age, user_id, user_id, user_id, user_id))
         candidates = await cur.fetchall()
     for candidate in candidates:
         if mutually_compatible(me, candidate):
