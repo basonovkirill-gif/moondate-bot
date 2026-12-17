@@ -105,6 +105,7 @@ def main_menu():
          InlineKeyboardButton(text="❔ Вопрос дня", callback_data="feature:daily")],
         [InlineKeyboardButton(text="🎨 Оформление", callback_data="feature:theme"),
          InlineKeyboardButton(text="🛡 Приватность", callback_data="feature:privacy")],
+        [InlineKeyboardButton(text="🛡 Проверка анкеты", callback_data="feature:review")],
         [InlineKeyboardButton(text="💎 Premium на 7 дней · 5 ⭐", callback_data="premium")]
     ])
 
@@ -115,6 +116,7 @@ def admin_menu():
         [InlineKeyboardButton(text="🆕 Новые жалобы", callback_data="admin:new")],
         [InlineKeyboardButton(text="📊 Статистика", callback_data="admin:stats")],
         [InlineKeyboardButton(text="👥 Все зарегистрированные анкеты", callback_data="admin:profiles:0")],
+        [InlineKeyboardButton(text="🛡 Проверка анкет", callback_data="admin:reviewqueue")],
         [InlineKeyboardButton(text="📢 Рассылка участникам", callback_data="admin:broadcast")],
         [InlineKeyboardButton(text="🏠 Главное меню бота", callback_data="admin:home")]
     ])
@@ -182,7 +184,8 @@ async def init_db():
             "profile_theme": "TEXT DEFAULT 'moon'",
             "profile_visible": "INTEGER DEFAULT 1",
             "notifications_enabled": "INTEGER DEFAULT 1",
-            "interest_filter": "TEXT DEFAULT ''"
+            "interest_filter": "TEXT DEFAULT ''",
+            "review_status": "TEXT DEFAULT ''"
         }
         for name, definition in migrations.items():
             if name not in columns:
@@ -793,6 +796,10 @@ async def send_profile_card(message, user, own=False, reply_markup=None):
             caption += "\n\n❔ ОТВЕТ ДНЯ\n" + extra[1]
         themes = {"moon": "🌙 Лунная", "blue": "💙 Синяя", "violet": "💜 Фиолетовая"}
         caption += "\n🎨 " + themes.get(extra[2] or "moon", "🌙 Лунная")
+    async with aiosqlite.connect(DB) as db:
+        review = await (await db.execute("SELECT review_status FROM users WHERE user_id=?", (user[0],))).fetchone()
+    if review and review[0] == "approved":
+        caption += "\n🛡 Анкета проверена модерацией (личность не подтверждена)"
     media_type = user[11] if len(user) > 11 else ""
     media_file_id = user[12] if len(user) > 12 else ""
     if media_type == "photo" and media_file_id:
@@ -2299,6 +2306,60 @@ async def send_admin_reports(answer, mode="all"):
             f"Причина: {reason}\nСтатус: {labels.get(status, status or '🆕 Новая')}",
             reply_markup=report_actions(rid, reporter)
         )
+
+
+
+@dp.callback_query(F.data == "feature:review")
+async def request_profile_review(callback: CallbackQuery):
+    async with aiosqlite.connect(DB) as db:
+        await db.execute("UPDATE users SET review_status='pending' WHERE user_id=?", (callback.from_user.id,))
+        await db.commit()
+    await callback.answer("Заявка отправлена.")
+    for admin_id in ADMIN_IDS:
+        try:
+            await bot.send_message(admin_id, "🛡 Запрос на проверку анкеты от пользователя " + str(callback.from_user.id))
+        except Exception:
+            pass
+    await callback.message.answer("Заявка передана модерации. Отметка означает только проверку содержания анкеты, а не подтверждение личности.")
+
+
+@dp.callback_query(F.data == "admin:reviewqueue")
+async def admin_review_queue(callback: CallbackQuery):
+    if callback.from_user.id not in ADMIN_IDS:
+        await callback.answer("Только для администратора.", show_alert=True)
+        return
+    async with aiosqlite.connect(DB) as db:
+        rows = await (await db.execute("SELECT user_id,nickname FROM users WHERE review_status='pending' ORDER BY user_id LIMIT 30")).fetchall()
+    await callback.answer()
+    if not rows:
+        await callback.message.answer("Новых заявок на проверку нет.", reply_markup=admin_menu())
+        return
+    for uid, nickname in rows:
+        await callback.message.answer(
+            "🛡 Проверить анкету: " + str(nickname) + " (" + str(uid) + ")",
+            reply_markup=kb([[InlineKeyboardButton(text="Отметить проверенной", callback_data="admin:review:" + str(uid))]])
+        )
+
+
+@dp.callback_query(F.data.startswith("admin:review:"))
+async def admin_review_approve(callback: CallbackQuery):
+    if callback.from_user.id not in ADMIN_IDS:
+        await callback.answer("Только для администратора.", show_alert=True)
+        return
+    try:
+        target = int(callback.data.rsplit(":", 1)[1])
+    except ValueError:
+        await callback.answer("Некорректный ID.", show_alert=True)
+        return
+    async with aiosqlite.connect(DB) as db:
+        cur = await db.execute("UPDATE users SET review_status='approved' WHERE user_id=? AND review_status='pending'", (target,))
+        await db.commit()
+    await callback.answer("Проверка отмечена." if cur.rowcount else "Заявка уже обработана.")
+    try:
+        await bot.send_message(target, "🛡 Твоя анкета проверена модерацией MoonDate. Эта отметка не подтверждает личность.")
+    except Exception:
+        pass
+    await callback.message.answer("Готово.", reply_markup=admin_menu())
 
 
 @dp.callback_query(F.data.startswith("admin:"))
