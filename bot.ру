@@ -481,14 +481,19 @@ async def finish_registration(callback: CallbackQuery, state: FSMContext):
 
 def render_profile(user, own=False):
     age = user[4]
+    is_admin = user[0] == ADMIN_ID
     lines = [
         "👤 " + ("ТВОЯ АНКЕТА" if own else "АНКЕТА"),
+    ]
+    if is_admin:
+        lines.append("🌟 🛡️ АДМИНИСТРАТОР MOONDATE")
+    lines.extend([
         f"Псевдоним: {user[1]}",
         f"Возраст: {age}",
         f"Город: {user[7] or 'Не указан'}",
         f"О себе: {user[8] or 'Не заполнено'}",
         f"Интересы: {user[2] or 'Не выбраны'}"
-    ]
+    ])
     if own:
         lines.append(f"Пол: {user[5] or 'Не указан'}")
         lines.append(f"Показывать: {user[6] or 'Все'}")
