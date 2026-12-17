@@ -223,8 +223,23 @@ class AccessMiddleware(BaseMiddleware):
         return await handler(event, data)
 
 
+class DeletePreviousBotMessageMiddleware(BaseMiddleware):
+    async def __call__(self, handler, event, data):
+        if isinstance(event, CallbackQuery):
+            # Keep the interests keyboard in place while the user selects several items.
+            # Keep the subscription prompt if verification fails, so it can be retried.
+            if event.data and not event.data.startswith("interest:") and event.data != "check_subscription":
+                if event.message:
+                    try:
+                        await event.message.delete()
+                    except Exception:
+                        logging.debug("Previous bot message could not be deleted", exc_info=True)
+        return await handler(event, data)
+
+
 dp.message.outer_middleware(AccessMiddleware())
 dp.callback_query.outer_middleware(AccessMiddleware())
+dp.callback_query.outer_middleware(DeletePreviousBotMessageMiddleware())
 
 
 async def admin_only(message):
@@ -288,6 +303,11 @@ async def check_subscription(callback: CallbackQuery, state: FSMContext):
         )
         return
     await callback.answer("Подписка подтверждена 💙")
+    if callback.message:
+        try:
+            await callback.message.delete()
+        except Exception:
+            logging.debug("Subscription prompt could not be deleted", exc_info=True)
     if await is_blocked(callback.from_user.id):
         await callback.message.answer("⛔ Доступ к боту ограничен.")
         return
