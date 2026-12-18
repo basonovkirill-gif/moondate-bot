@@ -127,6 +127,7 @@ def admin_menu():
         [InlineKeyboardButton(text="📋 Все жалобы", callback_data="admin:reports")],
         [InlineKeyboardButton(text="🆕 Новые жалобы", callback_data="admin:new")],
         [InlineKeyboardButton(text="📊 Статистика", callback_data="admin:stats")],
+        [InlineKeyboardButton(text="🖥 Загруженность сервера", callback_data="admin:serverload")],
         [InlineKeyboardButton(text="👥 Все зарегистрированные анкеты", callback_data="admin:profiles:0")],
         [InlineKeyboardButton(text="🛡 Проверка анкет", callback_data="admin:reviewqueue")],
         [InlineKeyboardButton(text="📢 Рассылка участникам", callback_data="admin:broadcast")],
@@ -2390,6 +2391,29 @@ async def admin_panel_callbacks(callback: CallbackQuery):
         await send_admin_reports(callback.message.answer, "all")
     elif action == "new":
         await send_admin_reports(callback.message.answer, "new")
+    elif action == "serverload":
+        try:
+            cpu, ram = await get_server_usage()
+            status = "⚠️ Высокая нагрузка" if cpu >= 80 or ram >= 80 else "🟢 Нагрузка в норме"
+            await callback.message.answer(
+                "🖥 ЗАГРУЖЕННОСТЬ СЕРВЕРА\\n"
+                "━━━━━━━━━━━━━━━━━━\\n"
+                f"Процессор (CPU): {cpu:.1f}%\\n"
+                f"Оперативная память (RAM): {ram:.1f}%\\n\\n"
+                f"{status}\\n"
+                "Предупреждение администраторам отправляется при достижении 80%.",
+                reply_markup=kb([
+                    [InlineKeyboardButton(text="🔄 Обновить показатели", callback_data="admin:serverload")],
+                    [InlineKeyboardButton(text="↩️ В админ-панель", callback_data="admin:home")]
+                ])
+            )
+        except Exception:
+            logging.exception("Could not read server usage from admin panel")
+            await callback.message.answer(
+                "⚠️ Не удалось получить показатели сервера. "
+                "Проверь, что бот запущен на Android/Linux с доступом к /proc/stat и /proc/meminfo.",
+                reply_markup=admin_menu()
+            )
     elif action == "stats":
         async with db_connect() as db:
             users = (await (await db.execute("SELECT COUNT(*) FROM users WHERE active=1")).fetchone())[0]
@@ -2809,12 +2833,11 @@ async def get_server_usage():
 
 
 async def server_monitor_loop():
-    """Log server load every minute and alert admins once per high-load period."""
+    """Check server load every minute and alert admins once per high-load period."""
     high_load_active = False
     while True:
         try:
             cpu, ram = await get_server_usage()
-            logging.info("SERVER LOAD | CPU: %.1f%% | RAM: %.1f%%", cpu, ram)
             overloaded = cpu >= 80 or ram >= 80
             if overloaded and not high_load_active:
                 high_load_active = True
