@@ -2396,11 +2396,11 @@ async def admin_panel_callbacks(callback: CallbackQuery):
             cpu, ram = await get_server_usage()
             status = "⚠️ Высокая нагрузка" if cpu >= 80 or ram >= 80 else "🟢 Нагрузка в норме"
             await callback.message.answer(
-                "🖥 ЗАГРУЖЕННОСТЬ СЕРВЕРА\\n"
-                "━━━━━━━━━━━━━━━━━━\\n"
-                f"Процессор (CPU): {cpu:.1f}%\\n"
-                f"Оперативная память (RAM): {ram:.1f}%\\n\\n"
-                f"{status}\\n"
+                "🖥 ЗАГРУЖЕННОСТЬ СЕРВЕРА\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                f"Процессор (CPU): {cpu:.1f}%\n"
+                f"Оперативная память (RAM): {ram:.1f}%\n\n"
+                f"{status}\n"
                 "Предупреждение администраторам отправляется при достижении 80%.",
                 reply_markup=kb([
                     [InlineKeyboardButton(text="🔄 Обновить показатели", callback_data="admin:serverload")],
