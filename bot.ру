@@ -16,7 +16,9 @@ from aiogram.fsm.storage.memory import MemoryStorage
 
 
 # Configuration
-TOKEN = os.environ["BOT_TOKEN"]
+TOKEN = os.getenv("BOT_TOKEN", "").strip()
+if not TOKEN:
+    raise RuntimeError("BOT_TOKEN is not set. Add your Telegram bot token to the environment.")
 ADMIN_ID = 2033716612
 ADMIN_IDS = {ADMIN_ID}
 TESTER_IDS = {1752371772}
@@ -30,9 +32,18 @@ MIN_AGE = 13
 MAX_AGE = 99
 VERSION = "5.2 TEST"
 
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s"
+)
 bot = Bot(TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
+
+
+def db_connect():
+    # A longer SQLite busy timeout prevents brief concurrent writes from
+    # failing immediately when handlers and background tasks overlap.
+    return aiosqlite.connect(DB, timeout=30)
 
 INTERESTS = ["Музыка", "Игры", "Кино", "Спорт", "Технологии", "Творчество"]
 GENDERS = ["Парень", "Девушка", "Не указывать"]
@@ -156,7 +167,10 @@ def choices(prefix, values):
 
 
 async def init_db():
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
+        # WAL allows readers to continue while another task writes to SQLite.
+        await db.execute("PRAGMA journal_mode=WAL")
+        await db.execute("PRAGMA synchronous=NORMAL")
         await db.execute("""
             CREATE TABLE IF NOT EXISTS users (
                 user_id INTEGER PRIMARY KEY,
@@ -316,7 +330,7 @@ async def init_db():
 
 
 async def get_user(user_id):
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         cur = await db.execute("""
             SELECT user_id, nickname, interests, age_confirmed, age, gender,
                    preference, city, about, username, active,
@@ -327,7 +341,7 @@ async def get_user(user_id):
 
 
 async def is_blocked(user_id):
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         cur = await db.execute(
             "SELECT 1 FROM blocked WHERE user_id=? "
             "AND (expires_at IS NULL OR datetime(expires_at) > CURRENT_TIMESTAMP)",
@@ -339,7 +353,7 @@ async def is_blocked(user_id):
 async def is_tester(user_id):
     if user_id in ADMIN_IDS:
         return True
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         cur = await db.execute("SELECT 1 FROM testers WHERE user_id=?", (user_id,))
         return await cur.fetchone() is not None
 
@@ -370,7 +384,7 @@ async def is_subscribed(user_id):
 
 async def update_username(user):
     if user and user.username:
-        async with aiosqlite.connect(DB) as db:
+        async with db_connect() as db:
             await db.execute("UPDATE users SET username=? WHERE user_id=?",
                              (user.username, user.id))
             await db.commit()
@@ -395,7 +409,7 @@ class AccessMiddleware(BaseMiddleware):
             activity_user = event.from_user.id
         if activity_user:
             try:
-                async with aiosqlite.connect(DB) as db:
+                async with db_connect() as db:
                     if activity_user in ADMIN_IDS:
                         await db.execute(
                             "INSERT INTO admin_presence(user_id,last_seen_at) VALUES (?,CURRENT_TIMESTAMP) "
@@ -654,7 +668,7 @@ async def finish_registration(callback: CallbackQuery, state: FSMContext):
 
 
 async def save_profile_data(user_id, data, media_type=None, media_file_id=None):
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         await db.execute("""
             INSERT INTO users
                 (user_id, nickname, interests, age_confirmed, age, gender,
@@ -681,7 +695,7 @@ async def save_profile_data(user_id, data, media_type=None, media_file_id=None):
 async def complete_registration(message: Message, state: FSMContext, media_type=None, media_file_id=None):
     data = await state.get_data()
     if data.get("media_only"):
-        async with aiosqlite.connect(DB) as db:
+        async with db_connect() as db:
             if media_type and media_file_id:
                 await db.execute("UPDATE users SET media_type=?, media_file_id=? WHERE user_id=?",
                                  (media_type, media_file_id, message.from_user.id))
@@ -734,7 +748,7 @@ async def edit_media(callback: CallbackQuery, state: FSMContext):
 @dp.callback_query(F.data == "media_remove")
 async def remove_profile_media(callback: CallbackQuery, state: FSMContext):
     await state.clear()
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         await db.execute("UPDATE users SET media_type='', media_file_id='' WHERE user_id=?",
                          (callback.from_user.id,))
         await db.commit()
@@ -776,11 +790,11 @@ def render_profile(user, own=False, is_tester=False, premium_until=None):
 
 
 async def send_profile_card(message, user, own=False, reply_markup=None):
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         is_tester = await (await db.execute(
             "SELECT 1 FROM testers WHERE user_id=?", (user[0],)
         )).fetchone() is not None
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         premium_row = await (await db.execute(
             "SELECT strftime('%d.%m.%Y %H:%M', premium_until) FROM users "
             "WHERE user_id=? AND premium_until IS NOT NULL "
@@ -788,7 +802,7 @@ async def send_profile_card(message, user, own=False, reply_markup=None):
         )).fetchone()
     premium_until = premium_row[0] if premium_row else None
     caption = render_profile(user, own=own, is_tester=is_tester, premium_until=premium_until)
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         extra = await (await db.execute("SELECT music, daily_answer, profile_theme FROM users WHERE user_id=?", (user[0],))).fetchone()
     if extra:
         if extra[0]:
@@ -797,7 +811,7 @@ async def send_profile_card(message, user, own=False, reply_markup=None):
             caption += "\n\n❔ ОТВЕТ ДНЯ\n" + extra[1]
         themes = {"moon": "🌙 Лунная", "blue": "💙 Синяя", "violet": "💜 Фиолетовая"}
         caption += "\n🎨 " + themes.get(extra[2] or "moon", "🌙 Лунная")
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         review = await (await db.execute("SELECT review_status FROM users WHERE user_id=?", (user[0],))).fetchone()
     if review and review[0] == "approved":
         caption += "\n🛡 Анкета проверена модерацией (личность не подтверждена)"
@@ -818,7 +832,7 @@ PREMIUM_DAYS = 7
 
 
 async def active_premium_until(user_id):
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         row = await (await db.execute(
             "SELECT premium_until FROM users WHERE user_id=? "
             "AND premium_until IS NOT NULL AND datetime(premium_until) > CURRENT_TIMESTAMP",
@@ -898,7 +912,7 @@ async def premium_successful_payment(message: Message):
         await message.answer("⚠️ Платёж получен, но данные покупки не совпали. Напиши администрации.")
         return
 
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         await db.execute("BEGIN IMMEDIATE")
         cur = await db.execute(
             "INSERT OR IGNORE INTO star_payments "
@@ -974,7 +988,7 @@ async def next_profile(user_id):
     if not me or not me[3] or not me[10] or not (me[7] or "").strip():
         return None
     min_age, max_age = age_range_for(me[4])
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         cur = await db.execute("""
             SELECT u.user_id, u.nickname, u.interests, u.age_confirmed, u.age,
                    u.gender, u.preference, u.city, u.about, u.username, u.active,
@@ -995,7 +1009,7 @@ async def next_profile(user_id):
             ORDER BY RANDOM()
         """, (user_id, min_age, max_age, me[7], user_id, user_id, user_id, user_id))
         candidates = await cur.fetchall()
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         filter_row = await (await db.execute("SELECT interest_filter FROM users WHERE user_id=?", (user_id,))).fetchone()
     selected_interest = filter_row[0] if filter_row else ""
     for candidate in candidates:
@@ -1048,7 +1062,7 @@ async def browse(callback: CallbackQuery):
 @dp.callback_query(F.data.startswith("skip:"))
 async def skip_profile(callback: CallbackQuery):
     target = int(callback.data.split(":", 1)[1])
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         await db.execute("INSERT OR IGNORE INTO skipped VALUES (?, ?)", (callback.from_user.id, target))
         await db.commit()
     await callback.answer("Анкета пропущена")
@@ -1056,7 +1070,7 @@ async def skip_profile(callback: CallbackQuery):
 
 
 async def incoming_like_counts(user_id):
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         rows = await (await db.execute("""
             SELECT u.gender, COUNT(*)
             FROM likes l JOIN users u ON u.user_id=l.from_id
@@ -1105,7 +1119,7 @@ def incoming_likes_text(counts):
 
 
 async def notify_incoming_like(user_id):
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         preference = await (await db.execute("SELECT notifications_enabled FROM users WHERE user_id=?", (user_id,))).fetchone()
     if preference and not preference[0]:
         return
@@ -1131,7 +1145,7 @@ async def notify_incoming_like(user_id):
 @dp.callback_query(F.data == "incoming:show")
 async def show_incoming_liker(callback: CallbackQuery):
     user_id = callback.from_user.id
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         row = await (await db.execute("""
             SELECT u.user_id, u.nickname, u.interests, u.age_confirmed, u.age,
                    u.gender, u.preference, u.city, u.about, u.username, u.active,
@@ -1165,7 +1179,7 @@ async def show_incoming_liker(callback: CallbackQuery):
 @dp.callback_query(F.data == "incoming:ignore")
 async def ignore_incoming_likes(callback: CallbackQuery):
     user_id = callback.from_user.id
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         await db.execute("""
             INSERT OR IGNORE INTO skipped (from_id, to_id)
             SELECT ?, l.from_id
@@ -1181,7 +1195,7 @@ async def inactive_user_reminder_loop():
     """Send at most one reminder after 48h without activity; restart-safe via SQLite."""
     while True:
         try:
-            async with aiosqlite.connect(DB) as db:
+            async with db_connect() as db:
                 rows = await (await db.execute("""
                     SELECT u.user_id
                     FROM users u
@@ -1276,7 +1290,7 @@ async def like_profile(callback: CallbackQuery):
     if not target_user or not my_user or not target_user[10] or not my_user[10]:
         await callback.answer("Эта анкета больше недоступна.", show_alert=True)
         return
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         cur_insert = await db.execute(
             "INSERT OR IGNORE INTO likes (from_id, to_id) VALUES (?, ?)",
             (callback.from_user.id, target)
@@ -1306,7 +1320,7 @@ async def like_profile(callback: CallbackQuery):
 @dp.callback_query(F.data == "matches")
 async def show_matches(callback: CallbackQuery):
     await callback.answer()
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         rows = await (await db.execute("""
             SELECT user_a, user_b FROM matches
             WHERE user_a=? OR user_b=? ORDER BY created_at DESC
@@ -1339,7 +1353,7 @@ async def open_match_chat(callback: CallbackQuery):
     if partner_id == user_id:
         await callback.answer("Нельзя открыть чат с собой.", show_alert=True)
         return
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         match = await (await db.execute("""
             SELECT 1 FROM matches
             WHERE (user_a=? AND user_b=?) OR (user_a=? AND user_b=?)
@@ -1388,7 +1402,7 @@ async def open_match_chat(callback: CallbackQuery):
 @dp.callback_query(F.data == "chat:end")
 async def end_match_chat(callback: CallbackQuery):
     user_id = callback.from_user.id
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         row = await (await db.execute(
             "SELECT partner_id FROM chat_sessions WHERE user_id=?", (user_id,)
         )).fetchone()
@@ -1415,7 +1429,7 @@ async def remove_match_chat(callback: CallbackQuery):
         await callback.answer("Некорректный пользователь.", show_alert=True)
         return
     user_id = callback.from_user.id
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         await db.execute("DELETE FROM chat_sessions WHERE user_id IN (?,?)", (user_id, partner_id))
         await db.execute("DELETE FROM matches WHERE (user_a=? AND user_b=?) OR (user_a=? AND user_b=?)",
                          (user_id, partner_id, partner_id, user_id))
@@ -1431,7 +1445,7 @@ async def report_chat_partner(callback: CallbackQuery):
     except ValueError:
         await callback.answer("Некорректный пользователь.", show_alert=True)
         return
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         match = await (await db.execute(
             "SELECT 1 FROM matches WHERE (user_a=? AND user_b=?) OR (user_a=? AND user_b=?)",
             (callback.from_user.id, partner_id, partner_id, callback.from_user.id)
@@ -1456,7 +1470,7 @@ async def report_chat_partner(callback: CallbackQuery):
 @dp.message(Command("endchat"))
 async def end_chat_command(message: Message):
     user_id = message.from_user.id
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         row = await (await db.execute(
             "SELECT partner_id FROM chat_sessions WHERE user_id=?", (user_id,)
         )).fetchone()
@@ -1483,7 +1497,7 @@ async def route_match_chat_message(message: Message):
     if len(body) > 2000:
         await message.answer("Сообщение слишком длинное. Максимум — 2000 символов.")
         return
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         session = await (await db.execute(
             "SELECT partner_id FROM chat_sessions WHERE user_id=?", (message.from_user.id,)
         )).fetchone()
@@ -1668,7 +1682,7 @@ async def cancel_delete(callback: CallbackQuery):
 @dp.callback_query(F.data == "delete:yes")
 async def confirm_delete(callback: CallbackQuery, state: FSMContext):
     uid = callback.from_user.id
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         await db.execute("UPDATE users SET active=0, age_confirmed=0 WHERE user_id=?", (uid,))
         await db.execute("DELETE FROM likes WHERE from_id=? OR to_id=?", (uid, uid))
         await db.execute("DELETE FROM skipped WHERE from_id=? OR to_id=?", (uid, uid))
@@ -1685,7 +1699,7 @@ async def report(message: Message):
     if len(reason) < 3:
         await message.answer("Использование: /report описание проблемы")
         return
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         cur = await db.execute("INSERT INTO reports (reporter, reason) VALUES (?, ?)",
                                (message.from_user.id, reason[:500]))
         report_id = cur.lastrowid
@@ -1705,7 +1719,7 @@ async def report(message: Message):
 
 @dp.message(Command("block"))
 async def self_block(message: Message):
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         await db.execute("INSERT OR IGNORE INTO blocked (user_id) VALUES (?)", (message.from_user.id,))
         await db.execute("UPDATE users SET active=0 WHERE user_id=?", (message.from_user.id,))
         await db.commit()
@@ -1721,7 +1735,7 @@ async def testing_panel(message: Message, state: FSMContext, user_id=None):
         await message.answer("⛔ Панель доступна только тестировщикам и администраторам.")
         return
     await state.clear()
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         admins = await (await db.execute(
             "SELECT user_id FROM admin_presence WHERE user_id IN (%s) "
             "AND datetime(last_seen_at) >= datetime('now','-5 minutes') ORDER BY user_id"
@@ -1785,7 +1799,7 @@ async def testing_contact(callback: CallbackQuery, state: FSMContext):
     if admin_id not in ADMIN_IDS:
         await callback.answer("Администратор не найден.", show_alert=True)
         return
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         active = await (await db.execute(
             "SELECT 1 FROM admin_presence WHERE user_id=? "
             "AND datetime(last_seen_at) >= datetime('now','-5 minutes')", (admin_id,)
@@ -1881,7 +1895,7 @@ async def admin_command(message: Message):
 async def send_admin_profiles_page(message, page=0):
     page_size = 8
     page = max(0, page)
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         total = (await (await db.execute(
             "SELECT COUNT(*) FROM users WHERE age_confirmed=1"
         )).fetchone())[0]
@@ -1955,7 +1969,7 @@ async def admin_profile_view(callback: CallbackQuery):
     if not user or not user[3]:
         await callback.answer("Анкета не найдена.", show_alert=True)
         return
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         blocked = await (await db.execute(
             "SELECT 1 FROM blocked WHERE user_id=? "
             "AND (expires_at IS NULL OR datetime(expires_at) > CURRENT_TIMESTAMP)",
@@ -2132,7 +2146,7 @@ async def admin_moderation_confirm(callback: CallbackQuery, state: FSMContext):
         return
     await callback.answer()
     if action == "delete":
-        async with aiosqlite.connect(DB) as db:
+        async with db_connect() as db:
             await db.execute("""
                 UPDATE users SET active=0, age_confirmed=0, age=0,
                     nickname='Удалённая анкета', interests='', gender='',
@@ -2156,7 +2170,7 @@ async def admin_moderation_confirm(callback: CallbackQuery, state: FSMContext):
             await state.clear()
             await callback.answer("Срок блокировки некорректен.", show_alert=True)
             return
-        async with aiosqlite.connect(DB) as db:
+        async with db_connect() as db:
             await db.execute("""
                 INSERT INTO blocked(user_id, expires_at) VALUES (?, datetime('now', ?))
                 ON CONFLICT(user_id) DO UPDATE SET expires_at=excluded.expires_at
@@ -2207,7 +2221,7 @@ async def admin_broadcast_preview(message: Message, state: FSMContext):
     if not announcement or len(announcement) > 3500:
         await message.answer("Отправь текстовое объявление до 3500 символов или /cancel.")
         return
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         total = (await (await db.execute(
             "SELECT COUNT(*) FROM users u WHERE u.active=1 "
             "AND NOT EXISTS (SELECT 1 FROM blocked b WHERE b.user_id=u.user_id "
@@ -2251,7 +2265,7 @@ async def admin_broadcast_confirm(callback: CallbackQuery, state: FSMContext):
     await state.clear()
     await callback.answer("Рассылка запущена.")
     await callback.message.answer("⏳ Отправляю объявление участникам...")
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         rows = await (await db.execute(
             "SELECT u.user_id FROM users u WHERE u.active=1 "
             "AND NOT EXISTS (SELECT 1 FROM blocked b WHERE b.user_id=u.user_id "
@@ -2287,7 +2301,7 @@ async def reports(message: Message):
 
 
 async def send_admin_reports(answer, mode="all"):
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         if mode == "new":
             query = "SELECT id, reporter, reason, status FROM reports WHERE status='new' ORDER BY id DESC LIMIT 20"
             rows = await (await db.execute(query)).fetchall()
@@ -2312,7 +2326,7 @@ async def send_admin_reports(answer, mode="all"):
 
 @dp.callback_query(F.data == "feature:review")
 async def request_profile_review(callback: CallbackQuery):
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         await db.execute("UPDATE users SET review_status='pending' WHERE user_id=?", (callback.from_user.id,))
         await db.commit()
     await callback.answer("Заявка отправлена.")
@@ -2329,7 +2343,7 @@ async def admin_review_queue(callback: CallbackQuery):
     if callback.from_user.id not in ADMIN_IDS:
         await callback.answer("Только для администратора.", show_alert=True)
         return
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         rows = await (await db.execute("SELECT user_id,nickname FROM users WHERE review_status='pending' ORDER BY user_id LIMIT 30")).fetchall()
     await callback.answer()
     if not rows:
@@ -2352,7 +2366,7 @@ async def admin_review_approve(callback: CallbackQuery):
     except ValueError:
         await callback.answer("Некорректный ID.", show_alert=True)
         return
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         cur = await db.execute("UPDATE users SET review_status='approved' WHERE user_id=? AND review_status='pending'", (target,))
         await db.commit()
     await callback.answer("Проверка отмечена." if cur.rowcount else "Заявка уже обработана.")
@@ -2377,7 +2391,7 @@ async def admin_panel_callbacks(callback: CallbackQuery):
     elif action == "new":
         await send_admin_reports(callback.message.answer, "new")
     elif action == "stats":
-        async with aiosqlite.connect(DB) as db:
+        async with db_connect() as db:
             users = (await (await db.execute("SELECT COUNT(*) FROM users WHERE active=1")).fetchone())[0]
             total = (await (await db.execute("SELECT COUNT(*) FROM reports")).fetchone())[0]
             new = (await (await db.execute("SELECT COUNT(*) FROM reports WHERE status='new'")).fetchone())[0]
@@ -2404,7 +2418,7 @@ async def report_action(callback: CallbackQuery, state: FSMContext):
         await callback.answer("Некорректная жалоба.", show_alert=True)
         return
     action, report_id = parts[1], int(parts[2])
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         row = await (await db.execute(
             "SELECT reporter, reason, status FROM reports WHERE id=?", (report_id,)
         )).fetchone()
@@ -2480,7 +2494,7 @@ async def send_admin_reply(message: Message, state: FSMContext):
         )
         await state.clear()
         return
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         await db.execute(
             "UPDATE reports SET status='answered', handled_by=?, admin_reply=? WHERE id=?",
             (ADMIN_ID, answer_text, report_id)
@@ -2499,7 +2513,7 @@ async def ban(message: Message):
         await message.answer("Использование: /ban USER_ID")
         return
     target = int(parts[1])
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         await db.execute("INSERT OR IGNORE INTO blocked (user_id) VALUES (?)", (target,))
         await db.execute("UPDATE users SET active=0 WHERE user_id=?", (target,))
         await db.commit()
@@ -2515,7 +2529,7 @@ async def unban(message: Message):
         await message.answer("Использование: /unban USER_ID")
         return
     target = int(parts[1])
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         await db.execute("DELETE FROM blocked WHERE user_id=?", (target,))
         await db.commit()
     await message.answer(f"Блокировка {target} снята. Пользователь может снова отправить /start.")
@@ -2533,7 +2547,7 @@ async def set_room(message: Message):
     if category not in ("music", "games", "cinema", "sport", "tech", "art") or not link.startswith("https://t.me/"):
         await message.answer("Проверь категорию и Telegram-ссылку.")
         return
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         await db.execute("""
             INSERT INTO rooms(category, link) VALUES (?, ?)
             ON CONFLICT(category) DO UPDATE SET link=excluded.link
@@ -2571,20 +2585,20 @@ class FeatureInput(StatesGroup):
 
 
 async def add_notification(user_id, body):
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         await db.execute("INSERT INTO notifications(user_id,body) VALUES (?,?)", (user_id, body[:500]))
         await db.commit()
 
 
 async def award_achievement(user_id, code):
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         await db.execute("INSERT OR IGNORE INTO achievements(user_id,code) VALUES (?,?)", (user_id, code))
         await db.commit()
 
 
 @dp.callback_query(F.data == "notifications")
 async def notifications_center(callback: CallbackQuery):
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         rows = await (await db.execute("SELECT body,created_at FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 20",
                                        (callback.from_user.id,))).fetchall()
     await callback.answer()
@@ -2613,7 +2627,7 @@ async def save_music(message: Message, state: FSMContext):
     if not value or len(value) > 120:
         await message.answer("Напиши до 120 символов.")
         return
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         await db.execute("UPDATE users SET music=? WHERE user_id=?", (value, message.from_user.id))
         await db.commit()
     await state.clear()
@@ -2638,7 +2652,7 @@ async def save_daily(message: Message, state: FSMContext):
     if not value or len(value) > 180:
         await message.answer("Ответ должен быть до 180 символов.")
         return
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         await db.execute("UPDATE users SET daily_answer=? WHERE user_id=?", (value, message.from_user.id))
         await db.commit()
     await award_achievement(message.from_user.id, "daily_answer")
@@ -2652,7 +2666,7 @@ async def achievements_page(callback: CallbackQuery):
     user = await get_user(uid)
     if user and user[3]:
         await award_achievement(uid, "profile_created")
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         rows = await (await db.execute("SELECT code,earned_at FROM achievements WHERE user_id=? ORDER BY earned_at DESC",
                                        (uid,))).fetchall()
     labels = {"profile_created": "🌙 Первая анкета", "first_like": "💙 Первая симпатия",
@@ -2664,7 +2678,7 @@ async def achievements_page(callback: CallbackQuery):
 
 @dp.callback_query(F.data == "feature:filter")
 async def feature_filter(callback: CallbackQuery):
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         row = await (await db.execute("SELECT interest_filter FROM users WHERE user_id=?", (callback.from_user.id,))).fetchone()
     current = row[0] if row else ""
     buttons = [[InlineKeyboardButton(text=("✅ " if current == interest else "") + interest,
@@ -2680,7 +2694,7 @@ async def filter_set(callback: CallbackQuery):
     if value not in INTERESTS:
         await callback.answer("Некорректный интерес.", show_alert=True)
         return
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         await db.execute("UPDATE users SET interest_filter=? WHERE user_id=?", (value, callback.from_user.id))
         await db.commit()
     await callback.answer("Фильтр сохранён.")
@@ -2688,7 +2702,7 @@ async def filter_set(callback: CallbackQuery):
 
 @dp.callback_query(F.data == "filter:clear")
 async def filter_clear(callback: CallbackQuery):
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         await db.execute("UPDATE users SET interest_filter='' WHERE user_id=?", (callback.from_user.id,))
         await db.commit()
     await callback.answer("Фильтр отключён.")
@@ -2711,7 +2725,7 @@ async def set_theme(callback: CallbackQuery):
     if value not in ("moon", "blue", "violet"):
         await callback.answer("Неизвестная тема.", show_alert=True)
         return
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         await db.execute("UPDATE users SET profile_theme=? WHERE user_id=?", (value, callback.from_user.id))
         await db.commit()
     await callback.answer("Оформление сохранено.")
@@ -2719,7 +2733,7 @@ async def set_theme(callback: CallbackQuery):
 
 @dp.callback_query(F.data == "feature:privacy")
 async def feature_privacy(callback: CallbackQuery):
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         row = await (await db.execute("SELECT profile_visible,notifications_enabled FROM users WHERE user_id=?",
                                       (callback.from_user.id,))).fetchone()
     visible, notifications = row if row else (1, 1)
@@ -2736,7 +2750,7 @@ async def feature_privacy(callback: CallbackQuery):
 
 @dp.callback_query(F.data == "feature:visibility")
 async def feature_visibility(callback: CallbackQuery):
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         await db.execute("UPDATE users SET profile_visible=CASE WHEN profile_visible=1 THEN 0 ELSE 1 END WHERE user_id=?",
                          (callback.from_user.id,))
         await db.commit()
@@ -2746,7 +2760,7 @@ async def feature_visibility(callback: CallbackQuery):
 
 @dp.callback_query(F.data == "feature:notify")
 async def feature_notify(callback: CallbackQuery):
-    async with aiosqlite.connect(DB) as db:
+    async with db_connect() as db:
         await db.execute("UPDATE users SET notifications_enabled=CASE WHEN notifications_enabled=1 THEN 0 ELSE 1 END WHERE user_id=?",
                          (callback.from_user.id,))
         await db.commit()
@@ -2765,7 +2779,11 @@ async def main():
     logging.info("MoonDate %s started", VERSION)
     reminder_task = asyncio.create_task(inactive_user_reminder_loop())
     try:
-        await dp.start_polling(bot)
+        await dp.start_polling(
+            bot,
+            polling_timeout=30,
+            allowed_updates=dp.resolve_used_update_types()
+        )
     finally:
         reminder_task.cancel()
         try:
