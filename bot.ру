@@ -2774,10 +2774,77 @@ async def unknown(message: Message):
         await message.answer("Не понял команду. Используй /menu для главного меню.")
 
 
+def read_cpu_counters():
+    """Read aggregate CPU counters from Linux /proc/stat (Android/Termux too)."""
+    with open("/proc/stat", "r", encoding="utf-8") as file:
+        first_line = file.readline().split()
+    if not first_line or first_line[0] != "cpu":
+        raise RuntimeError("CPU counters are unavailable")
+    values = [int(value) for value in first_line[1:]]
+    idle = values[3] + (values[4] if len(values) > 4 else 0)
+    return sum(values), idle
+
+
+async def get_server_usage():
+    """Return CPU and RAM usage percentages without blocking bot handlers."""
+    def sample():
+        total_before, idle_before = read_cpu_counters()
+        import time
+        time.sleep(1)
+        total_after, idle_after = read_cpu_counters()
+        total_delta = total_after - total_before
+        idle_delta = idle_after - idle_before
+        cpu = 0.0 if total_delta <= 0 else (1 - idle_delta / total_delta) * 100
+        memory = {}
+        with open("/proc/meminfo", "r", encoding="utf-8") as file:
+            for line in file:
+                parts = line.split()
+                if len(parts) >= 2 and parts[0].rstrip(":") in ("MemTotal", "MemAvailable"):
+                    memory[parts[0].rstrip(":")] = int(parts[1])
+        total_mem = memory.get("MemTotal", 0)
+        available_mem = memory.get("MemAvailable", 0)
+        ram = 0.0 if total_mem <= 0 else (total_mem - available_mem) / total_mem * 100
+        return max(0.0, min(100.0, cpu)), max(0.0, min(100.0, ram))
+    return await asyncio.to_thread(sample)
+
+
+async def server_monitor_loop():
+    """Log server load every minute and alert admins once per high-load period."""
+    high_load_active = False
+    while True:
+        try:
+            cpu, ram = await get_server_usage()
+            logging.info("SERVER LOAD | CPU: %.1f%% | RAM: %.1f%%", cpu, ram)
+            overloaded = cpu >= 80 or ram >= 80
+            if overloaded and not high_load_active:
+                high_load_active = True
+                alert = (
+                    "⚠️ ВЫСОКАЯ ЗАГРУЗКА MOONDATE\n"
+                    "━━━━━━━━━━━━━━━━━━\n"
+                    f"CPU: {cpu:.1f}%\n"
+                    f"RAM: {ram:.1f}%\n\n"
+                    "Порог предупреждения: 80%. Проверь нагрузку на Redmi/сервер."
+                )
+                for admin_id in ADMIN_IDS:
+                    try:
+                        await bot.send_message(admin_id, alert)
+                    except Exception:
+                        logging.exception("Could not send server-load alert to admin %s", admin_id)
+            elif not overloaded and high_load_active:
+                high_load_active = False
+                logging.info("Server load returned below 80%%; alert state reset.")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logging.exception("Server monitoring failed")
+        await asyncio.sleep(60)
+
+
 async def main():
     await init_db()
     logging.info("MoonDate %s started", VERSION)
     reminder_task = asyncio.create_task(inactive_user_reminder_loop())
+    monitor_task = asyncio.create_task(server_monitor_loop())
     try:
         await dp.start_polling(
             bot,
@@ -2786,10 +2853,8 @@ async def main():
         )
     finally:
         reminder_task.cancel()
-        try:
-            await reminder_task
-        except asyncio.CancelledError:
-            pass
+        monitor_task.cancel()
+        await asyncio.gather(reminder_task, monitor_task, return_exceptions=True)
 
 
 if __name__ == "__main__":
